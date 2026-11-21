@@ -51,6 +51,8 @@ Stove.views.online = async function viewOnline(root, arg, alive) {
     const url = q => `${api.base}/api/control?token=${token}&${q}`;
     const examples = [["Switch on", url("state=on")], ["Switch off", url("state=off")],
       ["Set 22.5 °C", url("temp=22.5")], ["Level 3, fan auto", url("level=3&fan=auto")],
+      ["Off in 2 hours", url("state=off&in=2h")], ["On at 06:30, 22 °C", url("state=on&at=06:30&temp=22")],
+      ["Cancel the timers", url("cancel=all")],
       ["A sentence", `${api.base}/api/command?token=${token}&format=text&text=`
         + encodeURIComponent("turn on and set the temperature to 23 degrees")],
       ["Siri shortcut", `${api.base}/api/command?token=${token}&format=text&text=`],
@@ -71,10 +73,13 @@ Stove.views.online = async function viewOnline(root, arg, alive) {
       h("dl", { class: "kv mt" }, ...examples.flatMap(([label, u]) => [h("dt", {}, label),
         h("dd", {}, copyBtn(u, `the URL: ${label}`, "Copy URL"))])),
       h("p", { class: "small muted mt" }, "GET or POST ", h("code", {}, "/api/control"), " with token= and any of "
-        + "state=on|off, temp=5–40, level=1–5, fan=0–5|high|auto. ", h("code", {}, "/api/state"),
+        + "state=on|off, temp=5–40, level=1–5, fan=0–5|high|auto. Timers: in=90, 2h or 1h30, or at=06:30, with "
+        + "state=on|off (nothing is switched now; temp, level and fan go with an on timer), for=2h (switch now, back "
+        + "after 2 h), cancel=on|off|all. ", h("code", {}, "/api/state"),
         " tells what the stove does. Add format=text for a sentence instead of JSON (Siri can speak it)."),
       h("p", { class: "small muted" }, h("code", {}, "/api/command"), " takes a sentence in text= — "
-        + "“turn on and set the temperature to 23 degrees”, “fan auto”, “two degrees warmer”, “how is the stove”. "
+        + "“turn on and set the temperature to 23 degrees”, “fan auto”, “two degrees warmer”, “turn off in 2 hours”, "
+        + "“how is the stove”. "
         + "For Siri: a shortcut “Control the stove” — Ask for Input, URL Encode, Get Contents of URL (the Siri "
         + "shortcut URL with the encoded text after text=), Speak Text. Ready-made shortcuts and the steps: README."),
       h("p", { class: "small muted" }, "Keep the token secret: anyone at home who has it can control the stove."),

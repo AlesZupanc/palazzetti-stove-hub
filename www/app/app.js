@@ -46,6 +46,7 @@ const ICONS = {
   fan: '<circle cx="12" cy="12" r="1.7"/><path d="M12 10.3c-.4-2.6.2-5.6 3-6.2 2.2-.4 3.1 2.2 1.3 3.7-1.2.9-2.7 1.6-4.3 2.5zM13.7 12c2.6-.4 5.6.2 6.2 3 .4 2.2-2.2 3.1-3.7 1.3-.9-1.2-1.6-2.7-2.5-4.3zM12 13.7c.4 2.6-.2 5.6-3 6.2-2.2.4-3.1-2.2-1.3-3.7 1.2-.9 2.7-1.6 4.3-2.5zM10.3 12c-2.6.4-5.6-.2-6.2-3-.4-2.2 2.2-3.1 3.7-1.3.9 1.2 1.6 2.7 2.5 4.3z"/>',
   thermo: '<path d="M14 14.6V5.5a2 2 0 0 0-4 0v9.1a4 4 0 1 0 4 0z"/><path d="M12 9.5v6"/>',
   clock: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
+  timer: '<circle cx="12" cy="13.5" r="7.5"/><path d="M12 9.5v4l2.5 1.5M9.5 2.5h5M12 2.5V6M18.5 6.5 20 5"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
   minus: '<path d="M5 12h14"/>',
   check: '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
@@ -106,6 +107,38 @@ function daysText(days) {
     i = j + 1;
   }
   return runs.join(", ");
+}
+
+/* Minutes as "30 min", "2 h", "2 h 30 min". */
+function fmtDur(min) {
+  const hh = Math.floor(min / 60), mm = min % 60;
+  return hh && mm ? `${hh} h ${mm} min` : hh ? `${hh} h` : `${mm} min`;
+}
+
+/* Seconds until something as "in 1 h 58 min"; "" once it is due. */
+function fmtIn(sec) {
+  if (!(sec > 0)) return "";
+  const m = Math.round(sec / 60);
+  if (m < 1) return "in less than a minute";
+  if (m <= 1440) return "in " + fmtDur(m);
+  const hh = Math.floor(m % 1440 / 60);
+  return `in ${Math.floor(m / 1440)} d` + (hh ? ` ${hh} h` : "");       // "in 1 d", "in 2 d 15 h"
+}
+
+/* One-off timers: a hub from before them sends no scheduler.timers, and then the app shows nothing
+   about them. Their times are always the hub's own strings (when, time), never the phone's clock. */
+const timersOk = S => !!(S && S.scheduler && Array.isArray(S.scheduler.timers));
+/* "off at 23:00", "on tomorrow at 06:30", "on Tue at 06:30" (the hub's when after the action, not "on on Tue"). */
+const timerWhen = t => `${t.action} ${t.action === "on" ? t.when.replace(/^on /, "") : t.when}`;
+
+/* What this browser last picked in the timer sheet: {on_at: "06:30"}. */
+function timerPrefs() {
+  let p = null;
+  try { p = JSON.parse(localStorage.getItem("stove-timer") || "null"); } catch (e) { /* storage blocked */ }
+  return p && typeof p === "object" && /^\d{2}:\d{2}$/.test(p.on_at) ? { on_at: p.on_at } : {};
+}
+function saveTimerPrefs(p) {
+  try { localStorage.setItem("stove-timer", JSON.stringify(Object.assign(timerPrefs(), p))); } catch (e) { /* not stored */ }
 }
 
 function timeAgo(ms) {
@@ -188,7 +221,9 @@ function sheet(title, build, opts) {
     document.removeEventListener("keydown", onKey);
     document.body.style.overflow = "";
     openSheet = null;
-    if (prevFocus && prevFocus.focus) prevFocus.focus();
+    // (the button that opened it may be gone, e.g. the row of a timer just deleted)
+    const to = prevFocus && prevFocus.isConnected ? prevFocus : opts.refocus ? opts.refocus() : null;
+    if (to && to.focus) to.focus();
     if (opts.onClose) opts.onClose(result);
   }
   function onKey(e) { if (e.key === "Escape") close(); }
@@ -205,7 +240,8 @@ function sheet(title, build, opts) {
   document.body.style.overflow = "hidden";
   // Move focus into the sheet - on touch screens not into a text field, which would pop up the keyboard.
   const typing = matchMedia("(pointer: fine)").matches;
-  const first = typing ? panel.querySelector("input, select, textarea, .btn.primary, .btn") : panel;
+  const first = typing ? [...panel.querySelectorAll("input, select, textarea, .btn.primary, .btn")]
+    .find(el => el.getClientRects().length) : panel;      // (the first one that is shown)
   panel.tabIndex = -1;
   setTimeout(() => (first || panel).focus({ preventScroll: true }), 50);
   openSheet = { close };

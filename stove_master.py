@@ -14,6 +14,7 @@ Commands:
                                 online account (--new: make a new one)
   links [remove ID]             accounts that can reach the stove online
   schedule list | export [FILE|-] | import FILE|- [--replace]
+                                (list also shows the one-off timers)
   status                        print the stove status
 
 Config file: --config PATH, $STOVE_MASTER_CONFIG, /etc/stove-master/stove.ini or ./stove.ini
@@ -35,7 +36,7 @@ import palazzetti as plz
 from stovemaster import __version__
 from stovemaster import config as cfgmod
 from stovemaster.db import DB
-from stovemaster.scheduler import describe, entry_public, validate_entry
+from stovemaster.scheduler import DAY_NAMES, describe, entry_public, settings_text, validate_entry
 
 log = logging.getLogger("stove-master")
 
@@ -268,6 +269,8 @@ def api_token_cmd(cfg, args):
     print(f"  {base}/api/control?token={token}&state=off")
     print(f"  {base}/api/control?token={token}&temp=22.5")
     print(f"  {base}/api/control?token={token}&level=3&fan=auto")
+    print(f"  {base}/api/control?token={token}&state=off&in=2h        (a timer: off in 2 hours)")
+    print(f"  {base}/api/control?token={token}&state=on&at=06:30&temp=22")
     print(f"  {base}/api/command?token={token}&text=turn+on+and+set+the+temperature+to+23")
     print(f"  {base}/api/state                 (no token needed)")
     print("\nAdd &format=text for a sentence instead of JSON (e.g. for Siri to speak).")
@@ -307,6 +310,18 @@ def schedule_cmd(cfg, args):
             days = ",".join(("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")[d] for d in pub["days"])
             print(f"#{e['id']:<3} {e['start_time']}-{e['end_time']} {days:<28} {describe(e):<34} "
                   f"{'' if e['enabled'] else '(disabled) '}{e['name']}")
+        # (only read here: the running hub keeps the timers in memory, a change from here would be lost)
+        timers = db.get_setting("scheduler_timers", [])
+        timers = sorted((t for t in timers if isinstance(t, dict) and isinstance(t.get("due_ts"), (int, float)))
+                        if isinstance(timers, list) else [], key=lambda t: t["due_ts"])
+        if not timers:
+            print("no timers")
+        for t in timers:
+            due = time.localtime(t["due_ts"])
+            settings = settings_text(t.get("settings") or {})
+            by = ", ".join(x for x in (t.get("by") or "unknown", t.get("via")) if x)
+            print(f"timer #{t.get('id')}: {t.get('action')} {DAY_NAMES[due.tm_wday]} {time.strftime('%H:%M', due)}"
+                  f"{', ' + settings if settings else ''} (set by {by})")
     elif args.schedule_cmd == "export":
         data = [{k: v for k, v in entry_public(e).items() if k not in ("id", "fan_text", "overnight", "updated_by")}
                 for e in db.schedule_entries()]

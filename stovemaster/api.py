@@ -5,6 +5,10 @@ A Client is one connected browser: a ws:// connection on the home network
 hand decoded JSON messages to Hub.handle() and get JSON back; the Hub also
 pushes events (status, schedule, activity) to every client. See
 docs/protocol.md.
+
+One-off timers (timer.set, timer.cancel) switch the stove on or off once, "in"
+some minutes or "at" a time. The scheduler keeps and runs them; every change goes
+out to all clients as a status and a schedule event.
 """
 
 import collections
@@ -13,13 +17,14 @@ import json
 import logging
 import os
 import platform
+import re
 import threading
 import time
 
 import palazzetti as plz
 
-from . import __version__, urlapi
-from .scheduler import DAY_NAMES, describe, entry_public, validate_entry
+from . import __version__, timespec, urlapi
+from .scheduler import DAY_NAMES, describe, entry_public, parse_hhmm, settings_text, validate_entry
 from .stove import fan_text, summarize, validate_command
 from .updates import UpdateError, Updates
 
@@ -42,6 +47,14 @@ RATE_GAP = 900                        # longer gaps between samples do not count
 STALE_KG = 0.5                        # burnt less than this since "Tank refilled" / the alarm: not empty
 REFILL_PCT = 10                       # a level set this much (% of the tank) above the estimate: a refill
 NAME_MAX = 40
+CLOCK_NOT_SET = ("The hub's clock is not set yet (after a start it waits for the time from the internet). "
+                 "Try again in a few minutes.")
+AT_MSG = "at must be HH:MM or YYYY-MM-DDTHH:MM"
+# Activity entries that are also a push to the phones that chose "schedule": (title, tag)
+PUSHED = {("scheduler", "slot start"): ("Schedule: stove on", "schedule"),
+          ("scheduler", "slot end"): ("Schedule: stove off", "schedule"),
+          ("timer", "timer on"): ("Timer: stove on", "timer"),
+          ("timer", "timer off"): ("Timer: stove off", "timer")}
 
 
 class RPCError(Exception):
@@ -72,6 +85,38 @@ def days_text(days):
 
 def local_time(ts):
     return dt.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M") if ts else None
+
+
+def timer_text(t, now):
+    """A stored timer for Activity: 'off at 23:00', 'on tomorrow at 06:30', 'off on Tue at 06:30',
+    'on Tue at 06:30' (not "on on Tue", like the app's timerWhen)."""
+    when = timespec.when_text(dt.datetime.fromtimestamp(t["due_ts"]), now)
+    if t["action"] == "on" and when.startswith("on "):
+        when = when[3:]
+    return f"{t['action']} {when}"
+
+
+def utc_offsets(now_ts, days=8):
+    """The UTC offset of the hub's clock now (minutes) and [epoch, offset] at each change of summer or
+    winter time in the next days: the web app counts real time with them, also across a change.
+    -> (offset or None, changes)"""
+    def off(ts):
+        g = getattr(time.localtime(ts), "tm_gmtoff", None)
+        return None if g is None else g // 60
+    t = int(now_ts)
+    if off(t) is None:
+        return None, []
+    changes = []
+    for _ in range(days * 24):
+        n = t + 3600
+        if off(n) != off(t):
+            lo, hi = t, n                            # the first second of the new offset, in (lo, hi]
+            while hi - lo > 1:
+                mid = (lo + hi) // 2
+                lo, hi = (mid, hi) if off(mid) == off(t) else (lo, mid)
+            changes.append([hi, off(hi)])
+        t = n
+    return off(int(now_ts)), changes
 
 
 class Client:
@@ -116,6 +161,8 @@ class Hub:
             "schedule.save": (self.schedule_save, "any"),
             "schedule.delete": (self.schedule_delete, "any"),
             "schedule.enable": (self.schedule_enable, "any"),
+            "timer.set": (self.timer_set, "any"),
+            "timer.cancel": (self.timer_cancel, "any"),
             "probes.set": (self.probes_set, "any"),
             "pellets.reset": (self.pellets_reset, "any"),
             "pellets.refill": (self.pellets_refill, "any"),
@@ -135,6 +182,7 @@ class Hub:
                                "/etc/systemd/system/stove-master-update.path")
         db.on_event = self._on_event
         scheduler.notify = lambda subject, body: self.notify("problems", subject, body, tag="schedule-problem")
+        scheduler.on_change = self._timers_changed      # a timer fired, gave up or was dropped
 
     # -- lifecycle -------------------------------------------------------------
     def start(self):
@@ -466,9 +514,9 @@ class Hub:
 
     def _on_event(self, event):
         self.broadcast("activity", event_public(event))
-        if event["actor"] == "scheduler" and event["action"] in ("slot start", "slot end") and event["ok"]:
-            title = "Schedule: stove on" if event["action"] == "slot start" else "Schedule: stove off"
-            self.notify("schedule", title, event["detail"], tag="schedule")
+        hit = PUSHED.get((event["actor"], event["action"]))
+        if hit and event["ok"]:
+            self.notify("schedule", hit[0], event["detail"], tag=hit[1])
 
     # -- stove -------------------------------------------------------------------
     def status_get(self, client, p):
@@ -665,12 +713,16 @@ class Hub:
 
     # -- schedule ----------------------------------------------------------------
     def schedule(self):
-        now = dt.datetime.now()
+        now = self.scheduler.clock()
+        offset, changes = utc_offsets(now.timestamp())
         return {
             "enabled": self.scheduler.enabled,
             "entries": [entry_public(e) for e in self.db.schedule_entries()],
             "info": self.scheduler.info(now),
             "hub_time": now.strftime("%a %H:%M"),
+            "hub_ts": round(now.timestamp(), 1),
+            "utc_offset": offset,
+            "utc_changes": changes,
             "timezone": time.strftime("%Z"),
         }
 
@@ -723,6 +775,104 @@ class Hub:
         self.scheduler.set_enabled(enabled)
         self._log(client, "schedule " + ("resumed" if enabled else "paused"))
         return self._schedule_changed()
+
+    # -- one-off timers ------------------------------------------------------------
+    def _status_now(self):
+        """The last status with the scheduler's part read again: never waits for a box that is down."""
+        if self._last_status is not None:
+            return dict(self._last_status, scheduler=self.scheduler.info())
+        return self.read_status()
+
+    def _timers_changed(self):
+        """Every screen sees the timers at once. Also the scheduler's on_change (its own thread)."""
+        out = self._status_now()
+        self._publish(out)
+        self.broadcast("schedule", self.schedule())
+        self._wake.set()
+        return out
+
+    @staticmethod
+    def _minutes(p, name):
+        v = p.get(name)
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not 1 <= v <= 1440 or v != int(v):
+            raise RPCError(f"{name} must be a whole number of minutes, 1 to 1440")
+        return int(v)
+
+    def _timer_due(self, p, now):
+        """{"in": minutes} or {"at": "HH:MM" (the next one) | "YYYY-MM-DDTHH:MM"} -> epoch."""
+        if (p.get("in") is None) == (p.get("at") is None):
+            raise RPCError("give either in (minutes) or at (a time)")
+        if p.get("in") is not None:
+            return now.timestamp() + self._minutes(p, "in") * 60
+        v = p["at"]
+        try:
+            if isinstance(v, str) and re.fullmatch(r"\d{1,2}:\d{2}", v):
+                t = parse_hhmm(v)
+                return timespec.next_at(t.hour, t.minute, now).timestamp()
+            if isinstance(v, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}", v):
+                return dt.datetime.strptime(v, "%Y-%m-%dT%H:%M").timestamp()
+        except ValueError:
+            pass
+        raise RPCError(AT_MSG)
+
+    def _timers_public(self, records, now):
+        entries, enabled, timers = self.db.schedule_entries(), self.scheduler.enabled, self.scheduler.timers
+        return [self.scheduler.timer_public(t, now, entries, enabled, timers) for t in records]
+
+    def timer_set(self, client, p):
+        """{action: on|off, in: minutes | at: time, for?: minutes, setpoint?, power?, fan?, check?}
+
+        check: true only checks it (the URL API, before it switches the stove) and sets nothing."""
+        action = p.get("action")
+        if action not in ("on", "off"):
+            raise RPCError("action must be on or off")
+        if p.get("check") is not None and not isinstance(p["check"], bool):
+            raise RPCError("check must be true or false")   # (never a real timer for a "check": 1)
+        if not self.scheduler.clock_ok:
+            raise RPCError(CLOCK_NOT_SET, 409)
+        now = self.scheduler.clock()
+        due = self._timer_due(p, now)
+        back = None
+        if p.get("for") is not None:
+            back = self._minutes(p, "for")
+            if round(due / 60) * 60 + back * 60 - now.timestamp() > 7 * 86400 + 60:
+                raise RPCError("A timer can be at most 7 days ahead.")
+        settings = {k: p[k] for k in ("setpoint", "power", "fan") if p.get(k) is not None}
+        if p.get("check") is True:
+            # (the timer for "for" cannot clash: the first one replaced the only timer of its kind)
+            self.scheduler.set_timer(action, due, settings, now=now, check=True)
+            return {}
+        results = [self.scheduler.set_timer(action, due, settings, by=client.who, via=client.via, now=now)]
+        if back is not None:
+            results.append(self.scheduler.set_timer("off" if action == "on" else "on",
+                                                    results[0][0]["due_ts"] + back * 60, None,
+                                                    by=client.who, via=client.via, now=now))
+        for new, old, unchanged in results:
+            if unchanged:
+                continue
+            detail = timer_text(new, now)
+            if new["settings"]:
+                detail += ", " + settings_text(new["settings"])
+            if old and old["due_ts"] != new["due_ts"]:
+                detail += f", instead of {timespec.short_text(dt.datetime.fromtimestamp(old['due_ts']), now)}"
+            self._log(client, "timer set", detail)
+        out = self._timers_changed()
+        return dict(out, timers_set=self._timers_public([r[0] for r in results], now),
+                    timers_replaced=self._timers_public([r[1] for r in results if r[1]], now))
+
+    def timer_cancel(self, client, p):
+        """{id?, action?: on|off|all}: by id, else by kind, else all. Nothing to cancel is not an error."""
+        timer_id, action = p.get("id"), p.get("action")
+        if timer_id is not None and (isinstance(timer_id, bool) or not isinstance(timer_id, int)):
+            raise RPCError("id must be a timer id")
+        if action not in (None, "on", "off", "all"):
+            raise RPCError("action must be on, off or all")
+        gone = self.scheduler.cancel_timers(timer_id, None if action in (None, "all") else action)
+        now = self.scheduler.clock()
+        for t in gone:
+            self._log(client, "timer cancelled", timer_text(t, now))
+        out = self._timers_changed() if gone else self._status_now()
+        return dict(out, timers_cancelled=self._timers_public(gone, now))
 
     # -- activity, system ----------------------------------------------------------
     def events_list(self, client, p):

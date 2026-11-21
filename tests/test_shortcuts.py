@@ -1,6 +1,7 @@
 """tools/make-shortcuts.py: the Siri shortcuts, played against the hub as the iPhone would."""
 
 import contextlib
+import datetime as dt
 import importlib.util
 import io
 import os
@@ -12,7 +13,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from helpers import ROOT, FakeStove, make_config, temp_db
+from helpers import ROOT, Clock, FakeStove, make_config, temp_db
 
 from stovemaster import lan, urlapi
 from stovemaster.api import Hub
@@ -66,7 +67,8 @@ class Shortcuts(unittest.TestCase):
         cls.db = temp_db()
         cfg = make_config(web_bind="127.0.0.1", web_port="0", mdns_name="stove")
         cls.stove = FakeStove()
-        cls.server = lan.LanServer(Hub(cfg, cls.db, cls.stove, Scheduler(cls.db, cls.stove, cfg)), cfg)
+        cls.clock = Clock(dt.datetime(2026, 11, 21, 21, 0))       # the hub's clock: a Saturday, 21:00
+        cls.server = lan.LanServer(Hub(cfg, cls.db, cls.stove, Scheduler(cls.db, cls.stove, cfg, clock=cls.clock)), cfg)
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
         cls.base = f"http://127.0.0.1:{cls.server.server_address[1]}"
         cls.token = urlapi.api_token(cls.db)
@@ -79,7 +81,8 @@ class Shortcuts(unittest.TestCase):
     def test_the_files(self):
         out = tempfile.mkdtemp()
         with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(ms.main(["--token", self.token, "--out", out, "--no-sign"]), 0)
+            # (--token=: a random token may start with "-", which argparse would take for an option)
+            self.assertEqual(ms.main(["--token=" + self.token, "--out", out, "--no-sign"]), 0)
         names = sorted(os.listdir(out))
         self.assertEqual(names, sorted(n + ".shortcut" for n in ms.shortcuts("http://x", "t")))
         with open(os.path.join(out, "Control the stove.shortcut"), "rb") as f:
@@ -88,6 +91,18 @@ class Shortcuts(unittest.TestCase):
             wf = plistlib.load(f)
         url = wf["WFWorkflowActions"][0]["WFWorkflowActionParameters"]["WFURL"]["Value"]["string"]
         self.assertEqual(url, f"http://stove.local/api/control?token={self.token}&format=text&state=on")
+        with open(os.path.join(out, "Stove cancel timer.shortcut"), "rb") as f:
+            wf = plistlib.load(f)
+        url = wf["WFWorkflowActions"][0]["WFWorkflowActionParameters"]["WFURL"]["Value"]["string"]
+        self.assertEqual(url, f"http://stove.local/api/control?token={self.token}&format=text&cancel=all")
+        for name, prompt, kind, query in (("Stove off later", "In how many minutes?", "Number", "state=off&in="),
+                                          ("Stove on at", "At what time?", "Text", "state=on&at=")):
+            with open(os.path.join(out, name + ".shortcut"), "rb") as f:
+                ask, _, get, _ = plistlib.load(f)["WFWorkflowActions"]
+            params = ask["WFWorkflowActionParameters"]
+            self.assertEqual((params["WFAskActionPrompt"], params["WFInputType"]), (prompt, kind), name)
+            url = get["WFWorkflowActionParameters"]["WFURL"]["Value"]["string"]
+            self.assertEqual(url, f"http://stove.local/api/control?token={self.token}&format=text&{query}" + ms.OBJ)
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             ms.main(["--token", "no spaces!", "--out", out])
 
@@ -104,6 +119,22 @@ class Shortcuts(unittest.TestCase):
         self.assertEqual(run(sc["Stove on"]), "OK, switching on.")
         self.assertTrue(run(sc["How is the stove"]).startswith("Stove is "))
         self.assertIn("did not understand", run(sc["Control the stove"], "make me a coffee"))
+        # the one-off timers (the hub's clock says Saturday 21:00)
+        self.stove.commands.clear()
+        self.assertEqual(run(sc["Stove cancel timer"]), "OK, there was no timer.")
+        self.assertEqual(run(sc["Stove off later"], "90"), "OK, switching off at 22:30, in 1 hour 30 minutes.")
+        self.assertEqual(run(sc["Stove on at"], "6:30"), "OK, switching on tomorrow at 06:30, in 9 hours 30 minutes. "
+                                                         "It keeps burning until you turn it off.")
+        self.assertEqual(run(sc["Stove on at"], "21"),                # a time, never 21 degrees
+                         "OK, switching on tomorrow at 21:00, in 1 day, instead of tomorrow at 06:30. "
+                         "It keeps burning until you turn it off.")
+        self.assertEqual(self.stove.commands, [])                  # nothing is switched now
+        self.assertTrue(run(sc["How is the stove"]).endswith(" It switches off at 22:30, in 1 hour 30 minutes, and "
+                                                             "switches on tomorrow at 21:00, in 1 day."))
+        self.assertIn("in is empty", run(sc["Stove off later"], ""))
+        self.assertIn("at must be a time like 06:30", run(sc["Stove on at"], "soon"))
+        self.assertEqual(run(sc["Stove cancel timer"]), "OK, both timers are cancelled.")
+        self.assertEqual(self.stove.commands, [])
 
 
 if __name__ == "__main__":

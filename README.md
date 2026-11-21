@@ -88,8 +88,8 @@ MIT licence, see [LICENSE](LICENSE). Found a security problem? Please report it 
   * [Ready-made SD card](#ready-made-sd-card-wifi-and-the-bridge-preset) · [Install](#install-on-the-raspberry-pi) ·
     [stove.local](#stovelocal-mdns) · [The local dashboard](#the-local-dashboard-no-login) ·
     [Local API](#local-api-plain-urls-eg-for-siri) · [Weekly scheduler](#weekly-scheduler) ·
-    [Configuration](#configuration-of-the-pi) · [Behind your own reverse proxy](#behind-your-own-reverse-proxy) ·
-    [Command line](#command-line-of-the-pi)
+    [One-off timer](#one-off-timer) · [Configuration](#configuration-of-the-pi) ·
+    [Behind your own reverse proxy](#behind-your-own-reverse-proxy) · [Command line](#command-line-of-the-pi)
 * [The website on the VPS](#the-website-on-the-vps-www)
   * [Deploy](#deploy-on-the-vps) · [Automatic updates](#automatic-updates) · [What changes in nginx](#what-deploysh-does-to-nginx) ·
     [Accounts](#accounts-administrators-and-e-mail) · [E-mail (own mail server)](#e-mail) ·
@@ -121,8 +121,8 @@ MIT licence, see [LICENSE](LICENSE). Found a security problem? Please report it 
   encrypted with a key derived from your password, which never leaves your browser. Sign in on a
   new phone and the stoves are there; the server still cannot open them.
 * **The app installs** to the home screen (a PWA) and sends **push notifications** — alarms, a
-  stove that did not light, the hub going offline, and if you like the schedule switching the
-  stove on and off — on Android, on iPhone/iPad (iOS 16.4+, app added to the home screen) and on
+  stove that did not light, the hub going offline, and if you like the schedule or a one-off timer
+  switching the stove on and off — on Android, on iPhone/iPad (iOS 16.4+, app added to the home screen) and on
   desktop browsers. The Pi encrypts each notification for your phone; the website and the push
   service (Google, Apple, …) only see ciphertext.
 
@@ -481,8 +481,8 @@ Rules that make it predictable and safe:
   a slot that already finished is not run a second time.
 * **The clock must be right.** The Pi Zero has no battery-backed clock, so after boot the
   scheduler waits (up to 10 minutes) until NTP has set the time (`wait_for_time_sync`).
-* **Pause / resume.** The *Automatic schedule* switch pauses everything (nothing is switched while
-  paused). Resuming inside a slot starts that slot.
+* **Pause / resume.** The *Automatic schedule* switch pauses the slots (no slot switches anything
+  while paused; one-off timers still run). Resuming inside a slot starts that slot.
 * **Editing a running slot:** changing its settings does not re-apply them (that happens at the
   next start); shortening it so that it is already over switches the stove off; deleting or
   disabling it leaves the stove as it is. Saving a slot that covers the current time starts it
@@ -501,6 +501,83 @@ also be listed, exported and imported as JSON: `sudo stove-master schedule list`
 
 (`days`: 0 = Monday … 6 = Sunday; names like `"Sat"` work too.)
 
+### One-off timer
+
+A **one-off timer** switches the stove on or off once, "in 2 hours" or "at 06:30". It is not a
+slot: it runs once and is then gone. (It has nothing to do with the stove's own status 1, "OFF
+(timer)", in the table [above](#how-the-connection-box-is-controlled).)
+
+| Do | How |
+|---|---|
+| off in 30 min, 1 h or 2 h | the power button on the **Stove** tab, then a chip under **Or turn it off later** |
+| on in 30 min, 1 h or 2 h, or at the time you used last | the power button while the stove is off, then **Or turn it on later** (*At 06:30* takes the place of 30 min once you set an on timer at a time) |
+| another time, a temperature, "turn off again after" | *Other…* under those chips: **After** or **At a time**, and for an on timer *Also set the temperature* and *Turn off again after* |
+| change or delete a timer | tap it on the Stove tab: its time (it keeps its day, unless a step of up to 6 hours crosses midnight: "tomorrow at 00:05" to 23:30 is tonight) or temperature, or *Delete this timer* |
+| Siri | "Hey Siri, control the stove" — "turn off in 2 hours", "turn on at 6:30 with 22 degrees", "cancel the timer", "when does it turn off"; or the shortcuts *Stove off later*, *Stove on at* and *Stove cancel timer* ([below](#siri-shortcuts-step-by-step)) |
+| URL | `state=off&in=2h`, `state=on&at=06:30&temp=22`, `state=on&for=90`, `cancel=all` (see [Local API](#local-api-plain-urls-eg-for-siri)) |
+
+The Stove tab shows each timer under the status: when, a countdown, its settings and what the
+schedule does around it ("Slot 'Night' switches it on again at 22:00."). Tap it to change it, or
+tap **Cancel**. The Schedule tab lists the timers under Now and Next.
+
+The rules:
+
+* **Once, at its minute.** A timer switches the stove on or off once, "in N minutes" (1 minute to
+  24 hours) or "at HH:MM" (the next such time on the hub's clock). The URL API also takes a date
+  and time up to 7 days ahead. Due times are whole minutes; a timer fires within about a second of
+  its minute.
+* **One of each kind.** There is at most one on timer and one off timer. A new timer replaces the
+  one of the same kind, and the answer says "instead of 23:00" (or "instead of tomorrow at 06:30",
+  "instead of 06:30 on Monday"). The same request sent again (same kind, same minute, same
+  settings) changes nothing. An on timer and an off timer at the same minute are refused.
+* **Settings go with an on timer.** An on timer may carry a target temperature, power and fan.
+  Values not given are left as the stove has them. An off timer takes no settings.
+* **"for".** Switch now (or at the timer's time), and the other way after that long. "On for 2 h"
+  is on now plus an off timer in 2 h; "on at 06:30 for 2 h" is an on timer at 06:30 plus an off
+  timer at 08:30; "off for 1 h" is off now plus an on timer in 1 h.
+* **It waits for the stove, like a slot does.** An on timer waits while the stove is cooling down
+  or in an unknown state (it tries again every minute) or in an alarm (every 5 minutes), and
+  retries while the box does not answer. It checks that the stove lights and sends ON at most three
+  times. After `start_wait_minutes` (30) it gives up and sends a push notification. An off timer
+  counts "already off or cooling down" as done, and does not switch off a stove in alarm. It retries
+  a box that does not answer until `off_grace_minutes` (120, at least 30 minutes) after its time,
+  then sends a notification.
+* **At its minute it has the last word over the running slot.** It counts like a command by hand
+  made at that minute. An off timer at or after a slot's start stops that slot from lighting the
+  stove. An on timer at or after a slot's end cancels that slot's switch-off. An on timer at a
+  slot's start sends one ON: the timer's settings win, the slot's settings fill the gaps. If you
+  cancel a timer like these before it is done, the slot starts the stove (or switches it off at its
+  end) as usual. Once an on timer has sent its ON (also when the box's answer to it got lost), it has
+  acted: cancelling it then does not bring the slot's switch-off back. Pausing the schedule drops
+  that switch-off too.
+* **Later slot boundaries still act** (the usual schedule rules). A slot that starts after an off
+  timer lights the stove again, also a slot right after the running one or an earlier overlapping
+  slot that resumes. A slot that is running when an on timer fires, or that starts while the stove
+  burns, switches the stove off at its end. The timer says so, e.g. "Slot 'Night' switches it on
+  again at 22:00." or "The schedule switches it off at 08:00."
+* **Commands by hand.** Switching on or off by hand (the app, Siri, a local program) at or after a timer's
+  time cancels that timer, so it stops retrying. A timer whose time has not come yet is kept:
+  lighting the stove tonight does not delete "on at 06:30 tomorrow". A timer counts the same way:
+  when its time comes, it stops an earlier timer of the other kind that is still trying (an on timer
+  still waiting for the stove to cool down, say), also when it is missed itself after a restart.
+* **Pause.** Timers run while the weekly schedule is paused. They are one-off commands you gave.
+* **Restarts and missed timers.** Timers are stored in the database. If the hub was not running at
+  a timer's time, an on timer is still run up to `start_wait_minutes` (30, at least 5) late and an
+  off timer up to `off_grace_minutes` (120, at least 5) late. Later than that it is dropped as
+  missed, written to **Activity**, and a notification goes out. A timer that was still trying when
+  the hub stopped does not switch the stove once its time is up (`start_wait_minutes` for an on
+  timer, `off_grace_minutes` for an off timer, as above): it gives up and sends a notification. An
+  on timer that then finds the stove burning leaves its temperature, power and fan as they are.
+* **The clock.** New timers are refused (409) until the hub's clock is set. Stored timers neither
+  fire nor count as missed before the scheduler's wait for NTP ends.
+* **Summer and winter time.** A timer's time is a fixed moment: "in 2 h" means 2 real hours. "At
+  02:30" on the night the clocks go forward becomes 03:30, and every text says 03:30. On the night
+  they go back, a time that comes twice means the first one.
+* **Activity and notifications.** Every step goes to **Activity** ("Timer set: on Tue at 06:30,
+  22 °C, instead of Sun 07:00", "Timer set: off on Tue at 08:30"). Phones that chose "When the
+  schedule or a timer switches the stove on or off" get "Timer: stove on" / "Timer: stove off".
+  Problems (did not light, could not switch off, missed) go to every phone with notifications on.
+
 ### Local API (plain URLs, e.g. for Siri)
 
 At home the hub also takes plain URLs — for Siri Shortcuts, Home Assistant, scripts or a bookmark:
@@ -511,9 +588,24 @@ http://stove.local/api/control?token=TOKEN&state=off                switch off
 http://stove.local/api/control?token=TOKEN&temp=22.5                target room temperature
 http://stove.local/api/control?token=TOKEN&level=3&fan=auto         fire power 1-5, fan 0-5 / high / auto
 http://stove.local/api/control?token=TOKEN&state=on&temp=23&fan=3   together (settings first, then on)
+http://stove.local/api/control?token=TOKEN&state=off&in=2h          a one-off timer: off in 2 hours
+http://stove.local/api/control?token=TOKEN&state=on&at=06:30&temp=22   on at 06:30 with 22 °C
+http://stove.local/api/control?token=TOKEN&state=on&for=90          on now, off again in 90 minutes
+http://stove.local/api/control?token=TOKEN&cancel=all               cancel the timers
 http://stove.local/api/command?token=TOKEN&text=turn on and set the temperature to 23 degrees
 http://stove.local/api/state                                        what it does now (no token)
 ```
+
+With `in=` or `at=` **nothing is switched now**: `state=on` or `state=off` says what the
+[one-off timer](#one-off-timer) does when its time comes, and `temp`, `level` and `fan` go with an
+on timer. `in` takes 1 minute to 24 hours: `90` (minutes), `90m`, `45 minutes`, `2h`, `1.5h`,
+`1,5h`, `1h30`, `2 hours 30 minutes`, `1:30` or `PT1H30M`. `at` takes a time of the hub's clock,
+the next one: `06:30`, `6:30`, `0630`, `18`, `18.30`, `6:30 pm`, `6pm`, `noon`, `midnight`, or a
+date and time up to 7 days ahead, `2026-11-22T06:30` (also with `Z` or `+01:00`). `for=` (the same
+durations) switches now, or at the timer's time, and back the other way after that long.
+`cancel=on`, `cancel=off` or `cancel=all` removes the on timer, the off timer or both; cancelling
+a timer that is not there is not an error. A blank `in=`, `at=`, `for=` or `cancel=` is refused
+(400), so an empty Siri answer never switches the stove now.
 
 `/api/command` takes a whole sentence (`text=`, in a URL with `%20` or `+` for spaces, or in a
 POST body) and works out the commands itself, in English as Siri dictates it:
@@ -526,12 +618,68 @@ POST body) and works out the commands itself, in English as Siri dictates it:
 | two degrees warmer · a bit colder · turn the heat down | target ± 2 / 0.5 / 1 °C |
 | fan 3 · fan speed two · fan auto · fan high · fan off | fan |
 | power 4 · level three · fire on maximum | fire power 1–5 |
-| how is the stove · what's the temperature · is it on | the state, spoken back |
+| how is the stove · what's the temperature · is it on | the state, spoken back (with the timers) |
+| turn off in two hours · in an hour and a half turn off · switch it off at 11 pm | an off timer |
+| turn on at 6:30 with 22 degrees · turn on tomorrow at 7 and set the temperature to 22 | an on timer with those settings, nothing now |
+| turn on for 2 hours · turn on at 6:30 for 2 hours · turn off for an hour | on (now or at 06:30) and off again 2 hours later; off now and on again in an hour |
+| turn off now and on at 7 · turn it off and back on at 6:30 · turn off at 11 and on at 7 | off now (or at 23:00) and an on timer |
+| cancel the timer · cancel the off timer · don't turn it on | cancel both timers, the off timer, the on timer |
+| when does it turn off · is there a timer · will it turn on at 7 | the timers, spoken back ("No timer is set." when there is none) |
 
-Several at once with "and", "then" or commas: *"turn on, set the temperature to 23 and fan
-auto"*. Settings are sent before switching on, switching off comes last. If a part is not
+Several at once with "and", "then", commas or full stops: *"turn on, set the temperature to 23
+and fan auto"*. Settings are sent before switching on, switching off comes last. If a part is not
 understood, **nothing** is done and the answer says which words it did not get — never half of
 what was meant.
+
+**A sentence with a time is done only when every word of it is understood.** A time is anything
+like "at 7", "6:30", "in 2 hours", "for an hour", "tonight", "later", "until", "when" or "before";
+"timer", "cancel", "not" and "again" count too. Such a sentence must be made of these pieces:
+
+* switching: turn or switch (it, the stove) on or off, start, light, ignite, fire up, shut down,
+  stop, put out the fire, extinguish, power down, "keep it on for 2 hours"; after "and" or "then"
+  also just "on at 7", "back on at 6:30", "off in 2 hours";
+* the time: now; in (or after) 90 minutes, 2 hours, 1.5 hours, an hour and a half, half an hour, 2
+  hours and 30 minutes (1 minute to 24 hours); for 2 hours; at 7, 6:30, 6.30, 1830, six thirty, 7
+  pm, noon, midnight, half past 6, quarter to 7, ten past 6, with today, tonight, tomorrow
+  (morning, evening), this evening, in the morning or at night; "for the night" (off now);
+* settings with an on: with 22 degrees, at 22 degrees, with the temperature at 22, at power 3, with
+  fan auto; or on their own: set it to 22, 22 degrees, power 3, fan auto, set the fan to 3;
+* cancels: cancel, delete or stop the (on, off) timer, cancel the timer to turn it on, turn the
+  timer off, don't turn it off;
+* questions: is there a timer, when does it turn off, how long until it turns off, will it turn on
+  at 7, did it turn off at 11, how long has it been on;
+* before or after a part: please, can you, could you, hey Siri, thanks, good night.
+
+Anything else with a time does nothing at all — it is never taken as "switch now" — and the answer
+ends with *Try: "turn off in 2 hours", "turn on at 6:30" or "cancel the timer".* For example "turn
+off later", "turn off tonight", "warm by 7", "turn it off. At 23.", "set an alarm to turn off for 2
+hours", "cancel the wake up timer", "cancel the on timer but keep the off timer", "will the heating
+come on at 7" or "turn on at 7?" (a command or a question? "can you turn it on at 7?" works).
+
+The parts must also fit together: one timer; a switch now with "for"; a switch now and then a timer
+the other way ("turn it off and on again at 18"); an off and an on timer; settings now and an off
+timer ("set it to 22 and turn off in 2 hours"); settings with an on timer, which go with it when they
+are said with it or after it, or when nothing is switched now ("turn on at 6:30 and set the
+temperature to 22"); cancels with any of these ("cancel the off timer and turn off at midnight");
+questions alone. Not: a switch now after a timer ("turn off at 11 and keep it off"), the same switch
+now and later, a command with a question. Two timers are refused at the same minute, when "turn on
+at 7 and off at 11" said at 21:00 would switch off first, and when "turn off at 11 and back on at
+10" (or "on at 9" said at 20:00, which would be 21:00) would switch on first, and when only one of
+two times says am, pm, noon or the day ("turn on at 7 and off at 10 in the morning": say it with
+both); the answer says why. 1 to 12 without am/pm is the sooner of the two ("at 7" said at 21:00 is
+07:00 tomorrow); "07:00" is always 7 in the morning. "Tonight at 1" is after midnight, "tonight at 7"
+said at 21:00 has passed (the answer says so), "tomorrow at 12" is noon, "tomorrow at 7" is 7 am,
+"tomorrow at 1" to "at 4" needs am or pm, and "tomorrow morning at 12" is not understood. Between
+midnight and 05:00 "tomorrow" is not understood (it could mean today): say "today at 7" or "at 7 in
+the morning". In a sentence with a time, "set it to 7" or "with 5" is not taken as degrees: say "7
+degrees".
+
+A sentence without a time is read as it always was: "turn on at 21" still means 21 °C and on now
+(say "turn on at 9 pm" or "at 21:00" for a timer). "at 13" to "at 23" is a time with minutes
+("at 18 15"), before the switch ("at 21 turn it on" and "I'm home at 19, turn it on" are not
+understood) or when the sentence also switches off, sets another temperature or has "for", a
+cancel or "back": "turn on at 18 and off at 23", "turn it on at 19. 22 degrees", "turn on at 21 for
+2 hours"; "with the temperature at 21" is always the temperature.
 
 The answer is JSON (`ok`, what was done, the stove's state, and `say`, a sentence); add
 `&format=text` to get only the sentence, e.g. "OK, target 22.5 degrees, switching on." or "Stove
@@ -539,9 +687,17 @@ is on (burning), level 3, fan auto. Room 21.4 degrees, target 22.5." GET and POS
 token can also come as header `X-Stove-Token` or `Authorization: Bearer TOKEN`, parameters also as
 a form or JSON body. Wrong values get a 400 with the reason, a wrong token a 401, a stove that does
 not answer a 502; the commands go one by one and stop at the first that fails, and the JSON's `done`
-lists the ones that went through before it (e.g. `["setpoint"]`). Every command appears in
-**Activity** as "API" with the caller's address. Programs on the Pi itself can use the same URLs
-with a token of their own, the [local token](#programs-on-the-pi-itself-the-local-token).
+lists the ones that went through before it (e.g. `["setpoint"]`). A timer while the hub's clock is
+not set yet gets a 409, and then nothing is sent. With a timer or `cancel` the JSON also has
+`timers_set`, `timers_replaced` and `timers_cancelled` (lists of timers, each with `action`, `at`,
+`time`, `when` and its settings); `done` still lists only the stove commands sent now. A timer
+is set before the stove is switched, so a timer the hub refuses switches nothing, and a wrong value
+sets no timer. If the stove then does not answer, the timer stays and the answer says both
+("Switching off at 23:00, in 2 hours, but switching on failed: ..."). A timer
+answers e.g. "OK, switching off at 23:00, in 2 hours." or, days ahead, "OK, switching on at 06:30
+on Monday, in 1 day 9 hours." Every command appears in **Activity** as "API" with the caller's
+address. Programs on the Pi itself can use the same URLs with a token of their own, the [local
+token](#programs-on-the-pi-itself-the-local-token).
 
 The **secret token** is on the local dashboard under **Online → API**, with ready URLs to copy and
 "Make a new secret token" (shown only on the home network, never online), or
@@ -583,7 +739,7 @@ temperature to 23 degrees" — *"OK, target 23 degrees, switching on."*)
 shortcuts below as `.shortcut` files with your token and address filled in:
 
 ```bash
-python3 tools/make-shortcuts.py --token TOKEN          # --host 192.168.1.60 if stove.local does not work
+python3 tools/make-shortcuts.py --token=TOKEN          # --host 192.168.1.60 if stove.local does not work
 ```
 
 The iPhone opens only *signed* shortcut files, and only a Mac can sign them: run the script on a
@@ -617,8 +773,11 @@ The others are shorter — **Get Contents of URL** with the URL, then **Speak Te
 | Stove off | `control?token=TOKEN&format=text&state=off` |
 | Stove warmer | `command?token=TOKEN&format=text&text=one+degree+warmer` |
 | Stove colder | `command?token=TOKEN&format=text&text=one+degree+colder` |
-| How is the stove | `state?format=text` |
+| How is the stove | `state?format=text` (also says the timers) |
 | Stove temperature | **Ask for Input** (type *Number*, prompt *Which temperature?*) first, then `control?token=TOKEN&format=text&temp=` + the variable **Provided Input** |
+| Stove off later | **Ask for Input** (type *Number*, prompt *In how many minutes?*) first, then `control?token=TOKEN&format=text&state=off&in=` + **Provided Input** |
+| Stove on at | **Ask for Input** (type *Text*, prompt *At what time?*), then **URL Encode** of **Provided Input** (an answer like "7 AM" has a space), then `control?token=TOKEN&format=text&state=on&at=` + **URL Encoded Text** (an answer like "6:30" or "21" is always a time, never degrees) |
+| Stove cancel timer | `control?token=TOKEN&format=text&cancel=all` |
 
 Tip: make *Control the stove* once, then long-press it → **Duplicate** and change the URL for
 the others. Any sentence works as a fixed text, e.g. `text=turn+on+and+set+the+temperature+to+22`
@@ -1001,7 +1160,10 @@ be picked on the Account or Online page.
 
 * **Stove** – a status card with a live flame, the state in words ("Burning", "Igniting" with the
   ignition step, "Alarm" in red with what to check), why it is on ("Schedule: Afternoon until
-  22:00") or when it starts next, and the power button (asks before switching). Below: a
+  22:00") or when it starts next, and the power button (asks before switching; the question also
+  offers **Or turn it off later** / **Or turn it on later**: 30 min, 1 h, 2 h or *Other…*, a
+  [one-off timer](#one-off-timer)). Each timer shows under the status with a countdown ("Off at
+  23:00 · in 1 h 58 min"); tap it to change it, or tap **Cancel**. Below: a
   **thermostat dial** for the target temperature (drag it, or tap/hold − and +, 0.5° steps; a dot
   marks the room temperature), **flame power** 1–5 as bars, the **room fan** (Off, 1–5, High,
   Auto), today's schedule as a strip with the pause switch, and all temperature probes (tap the
@@ -1056,9 +1218,10 @@ worker that also lets it start without network):
 
 **Push notifications** (Account → Notifications → *On this device*): alarms, a slot that could not
 start or a stove that did not light, a switch-off that failed, a Connection Box that stopped
-answering for 10 minutes, a new account adding the stove, the pellet tank running low or empty —
-and optionally whenever the schedule
-switches the stove on or off. *Send a test* checks the whole way. They work on Android, on desktop
+answering for 10 minutes, a new account adding the stove, the pellet tank running low or empty, a
+[one-off timer](#one-off-timer) that could not switch or was missed — and optionally whenever the
+schedule or a timer switches the stove on or off ("Timer: stove on"). *Send a test* checks the
+whole way. They work on Android, on desktop
 browsers, and on **iPhone/iPad with iOS 16.4 or newer when the app was added to the home screen
 and opened from there** (Apple allows web push only for installed web apps). The phone's push
 keys go to your stoves through the encrypted session; each stove encrypts its notifications for
@@ -1127,6 +1290,7 @@ through the website's app.
 | No push notifications | Account → Notifications → *Send a test*. On iPhone the app must be on the home screen (iOS 16.4+). The website needs `python3-cryptography` (Users → website status shows "Push notifications: available"). |
 | No e-mails | `sudo stove-cloud test-mail you@example.com`; look in spam; without e-mail the links are in `journalctl -u stove-cloud`. Own mail server: `sudo ./mail-server.sh --check` (port 25, reverse DNS, SPF/DKIM/DMARC), `sudo postqueue -p` shows waiting mail and why. Gmail as provider needs an app password. |
 | A slot did not run | **Activity** shows what the scheduler did and why; schedule paused? slot disabled? Pi time right (`timedatectl`)? stove in alarm or cooling? |
+| A timer did not switch | **Activity** (the Timer entries); was the hub clock set; was the stove cooling down or in alarm; was the hub off at that time (an on timer is missed after 30 min, an off timer after 2 h) |
 | Forgot the password | "Forgot password?" on the website, or `sudo stove-cloud reset-link NAME` on the VPS; add the stoves again afterwards |
 | Port 80 is used by something else on the Pi | `sudo pi/install.sh --port 8080` → `http://stove.local:8080/`, or put the hub [behind that web server](#behind-your-own-reverse-proxy) |
 

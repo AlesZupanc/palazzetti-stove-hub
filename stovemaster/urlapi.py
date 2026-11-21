@@ -15,6 +15,19 @@ Add format=text for a sentence instead of JSON (Siri can speak it). GET and POST
 the secret token may also come as header X-Stove-Token or "Authorization: Bearer TOKEN"
 (key= and X-Stove-Key, the first names, still work).
 
+One-off timers, with state=on or state=off (then nothing is switched now):
+  in     after this long: 90 (minutes), 90m, 2h, 1.5h, 1h30, 1:30 (1 minute to 24 hours)
+  at     at this time: 06:30, 6:30 pm, 1830, noon (the next one), or 2026-11-22T06:30
+         (also with Z or +01:00), up to 7 days ahead
+         temp, level and fan go with an on timer; an off timer takes none
+  for    switch now (or at the timer's time) and back the other way after this long:
+         state=on&for=2h = on now and off in 2 hours
+  cancel on | off | all  (the on timer, the off timer, or both)
+There is one on and one off timer at most: a new one replaces the one of its kind. A timer
+param left blank (in=) is refused, so an empty Siri answer never switches anything now.
+The reply then also has timers_set, timers_replaced and timers_cancelled; "done" still lists
+only the stove commands. Until the hub's clock is set, a new timer is refused with 409.
+
 Why a secret token: without it, any web page opened on a phone or PC at home could switch the
 stove on with a hidden link (browsers send such GET requests without asking). The token is
 shown on the local dashboard (Online -> API) and with: sudo stove-master api-token.
@@ -26,6 +39,7 @@ come through a proxy (lan.py checks that), so it cannot leak to or be used from 
 The header X-Stove-Actor (optional) says in the Activity log who made the call.
 """
 
+import datetime as dt
 import email.parser
 import email.policy
 import hmac
@@ -36,6 +50,7 @@ import secrets
 import threading
 import urllib.parse
 
+from . import timespec
 from .stove import fan_text
 
 ON = {"on", "1", "true", "yes", "start"}
@@ -44,6 +59,10 @@ FAN_WORDS = {"off": 0, "high": 6, "max": 6, "auto": 7}
 TOKEN_SETTING = "url_api_key"      # its first name; kept so that existing links keep working
 LOCAL_ACTOR = "Local program"      # Activity shows calls with the local token as this
 ACTOR_MAX = 40
+TIMER_PARAMS = ("in", "at", "for", "cancel")      # a blank one is a mistake, not left out (query())
+CANCEL_ALL = {"all", "timer", "timers", "yes", "true", "1"}
+EMPTY = {"in": "give a duration such as 90 (minutes), 2h or 1h30", "at": "give a time such as 06:30",
+         "for": "give a duration such as 2h", "cancel": "give on, off or all"}
 
 log = logging.getLogger("urlapi")
 
@@ -67,13 +86,28 @@ class APIError(Exception):
         self.status = status
 
 
-def parse_commands(params):
-    """Query parameters -> [(action, value)] in the order they should be sent (raises APIError)."""
+def parse_commands(params, now=None):
+    """Query parameters -> [(action, value)] in the order they should be sent (raises APIError).
+
+    Besides the stove commands: ("cancel", "on" | "off" | "all") and ("timer", the params of
+    timer.set, e.g. {"action": "off", "in": 120}). now: the hub's time, for at=."""
     p = {k.lower(): v.strip().lower() for k, v in params.items()}
-    known = {"token", "key", "format", "state", "power", "temp", "temperature", "setpoint", "level", "fan"}
+    known = {"token", "key", "format", "state", "power", "temp", "temperature", "setpoint", "level", "fan",
+             "in", "at", "for", "cancel"}
     unknown = sorted(set(p) - known)
     if unknown:
-        raise APIError(400, f"unknown parameter {unknown[0]!r} (use state, temp, level, fan)")
+        raise APIError(400, f"unknown parameter {unknown[0]!r} (use state, temp, level, fan, in, at, for, cancel)")
+    for k in TIMER_PARAMS:
+        if k in p and not p[k]:
+            raise APIError(400, f"{k} is empty: {EMPTY[k]}")
+    cancel = None
+    if "cancel" in p:
+        if p["cancel"] in ("on", "off"):
+            cancel = p["cancel"]
+        elif p["cancel"] in CANCEL_ALL:
+            cancel = "all"
+        else:
+            raise APIError(400, "cancel must be on, off or all")
     switch = None
     level = p.get("level")
     for name in ("state", "power"):
@@ -87,19 +121,46 @@ def parse_commands(params):
                 level = v
             else:
                 raise APIError(400, f"{name} must be on or off")
-    out = []
+    timed = "in" in p or "at" in p
+    if (timed or "for" in p) and not switch:
+        raise APIError(400, "in, at and for need state=on or state=off")
+    if "in" in p and "at" in p:
+        raise APIError(400, "use in or at, not both")
+    settings = []
     temp = p.get("temp") or p.get("temperature") or p.get("setpoint")
     if temp:
-        out.append(("setpoint", temp.replace(",", ".")))
+        settings.append(("setpoint", temp.replace(",", ".")))
     if level:
-        out.append(("power", level))
+        settings.append(("power", level))
     if "fan" in p:
         fan = p["fan"]
-        out.append(("fan", FAN_WORDS.get(fan, fan)))
-    if switch:
-        out.append((switch, None))
+        settings.append(("fan", FAN_WORDS.get(fan, fan)))
+    if switch == "off" and settings and (timed or "for" in p):
+        raise APIError(400, "temp, level and fan go with state=on, not with a timer that switches off")
+    try:
+        back = timespec.parse_duration(p["for"], "for") if "for" in p else None
+        spec = None
+        if "in" in p:
+            spec = {"action": switch, "in": timespec.parse_duration(p["in"], "in")}
+        elif "at" in p:
+            at = timespec.parse_at(p["at"], now or dt.datetime.now())
+            spec = {"action": switch, "at": at.strftime("%Y-%m-%dT%H:%M")}
+    except ValueError as e:
+        raise APIError(400, str(e)) from None
+    out = [("cancel", cancel)] if cancel else []
+    if spec:                                       # a timer: nothing is switched now
+        spec.update(settings)
+        if back:
+            spec["for"] = back
+        out.append(("timer", spec))
+    else:
+        out += settings
+        if switch:
+            out.append((switch, None))
+        if back:
+            out.append(("timer", {"action": "off" if switch == "on" else "on", "in": back}))
     if not out:
-        raise APIError(400, "nothing to do: give state, temp, level or fan")
+        raise APIError(400, "nothing to do: give state, temp, level, fan or cancel")
     return out
 
 
@@ -170,10 +231,11 @@ def room_temp(state, probes):
     return temps.get(room) if room else None
 
 
-def describe_state(state, probes, name="The stove"):
-    """One sentence for Siri."""
+def describe_state(state, probes, name="The stove", now=None):
+    """One sentence for Siri (and one more for the timers)."""
+    timers = describe_timers((state.get("scheduler") or {}).get("timers"), now)
     if state.get("error"):
-        return f"{name} cannot be reached: {state['error']}."
+        return f"{name} cannot be reached: {state['error']}." + (" " + timers if timers else "")
     phase = state.get("phase")
     if state.get("alarm"):
         text = f"{name} reports an alarm: {state.get('status_text')}."
@@ -196,23 +258,103 @@ def describe_state(state, probes, name="The stove"):
             text += " The pellet tank is empty."
         else:
             text += f" Pellets: about {tank['left']:g} kilos left, {tank['pct']} percent of the tank."
-    return text
+    return text + (" " + timers if timers else "")
 
 
-def describe_done(commands):
+def _setting_text(action, value):
+    if action == "setpoint":
+        return f"target {float(value):g} degrees"
+    if action == "power":
+        return f"level {value}"
+    if action == "fan":
+        return f"fan {fan_text(value).lower()}"
+    return None
+
+
+def _when(t, now):
+    """'at 23:00', 'tomorrow at 06:30', 'at 06:30 on Monday' (never "switching on on Monday")."""
+    return timespec.when_text(dt.datetime.fromtimestamp(t["at"]), now, spoken=True)
+
+
+def _instead(t, now):
+    """What comes after "instead of": '23:00', 'tomorrow at 06:30', '06:30 on Monday'."""
+    when = _when(t, now)
+    return when[3:] if when.startswith("at ") else when
+
+
+def describe_done(commands, results=None, now=None):
+    """'OK, target 22 degrees, switching on.' results: what each command answered (the timer.set and
+    timer.cancel replies; None for a stove command), for the timers: 'OK, switching on, and off again
+    at 23:00, in 2 hours.' and the timer's note as a sentence of its own."""
+    parts, notes = _done_parts(commands, results, now)
+    return " ".join(["OK, " + ", ".join(parts) + "."] + notes)
+
+
+def describe_failed(commands, results, now, error, failed=None):
+    """The error, after what went through (commands, with what each answered): 'Both timers are
+    cancelled, but: <error>', 'Switching off at 23:00, in 2 hours, but switching on failed: <error>'.
+    failed: the stove command that failed, if it was one."""
+    if not any(r and (r.get("timers_set") or r.get("timers_cancelled")) for r in results):
+        return error
+    text = ", ".join(_done_parts(commands, results, now)[0])
+    action, value = failed or (None, None)
+    doing = f"switching {action}" if action in ("on", "off") else \
+        f"setting {_setting_text(action, value)}" if action in ("setpoint", "power", "fan") else ""
+    return f"{text[:1].upper()}{text[1:]}, but{' ' + doing + ' failed' if doing else ''}: {error}"
+
+
+def _done_parts(commands, results=None, now=None):
+    if results is None:
+        results = [None] * len(commands)
+    now = now or dt.datetime.now()
+    parts, notes, switch, timers = [], [], None, []
+    for (action, value), r in zip(commands, results):
+        if action == "on" or action == "off":
+            parts.append(f"switching {action}")
+            switch = action
+        elif action == "cancel":
+            gone = (r or {}).get("timers_cancelled") or []
+            if not gone:
+                parts.append("there was no timer" if value == "all" else f"there was no {value} timer")
+            elif len(gone) == 1:
+                parts.append(f"the timer to switch {gone[0]['action']} {_when(gone[0], now)} is cancelled")
+            else:
+                parts.append("both timers are cancelled")
+        elif action == "timer":
+            replaced = (r or {}).get("timers_replaced") or []
+            timers += [(t, replaced) for t in (r or {}).get("timers_set") or []]
+        elif _setting_text(action, value):
+            parts.append(_setting_text(action, value))
+    # The timers last, in the order they come: "switching off at 23:00, in 2 hours, and on again
+    # tomorrow at 06:30" (also when the sentence said the on timer first).
+    for i, (t, replaced) in enumerate(sorted(timers, key=lambda x: x[0]["at"])):
+        a = t["action"]
+        text = (f"and {a} again " if switch and switch != a else f"switching {a} ") + _when(t, now)
+        if i == 0:
+            text += ", in " + timespec.span_text(t["at"] - now.timestamp())
+        extra = [_setting_text(k, t[k]) for k in ("setpoint", "power", "fan") if t.get(k) is not None]
+        if extra:
+            text += ", with " + ", ".join(extra)
+        old = [o for o in replaced if o["action"] == a and o["at"] != t["at"]]
+        if old:
+            text += ", instead of " + _instead(old[0], now)
+        parts.append(text)
+        if t.get("note"):
+            notes.append(t["note"])
+        switch = a
+    return parts, notes
+
+
+def describe_timers(timers, now=None, subject="It"):
+    """'It switches off at 23:00, in 1 hour 58 minutes.' ('' without timers)."""
+    now = now or dt.datetime.now()
     parts = []
-    for action, value in commands:
-        if action == "on":
-            parts.append("switching on")
-        elif action == "off":
-            parts.append("switching off")
-        elif action == "setpoint":
-            parts.append(f"target {float(value):g} degrees")
-        elif action == "power":
-            parts.append(f"level {value}")
-        elif action == "fan":
-            parts.append(f"fan {fan_text(value).lower()}")
-    return "OK, " + ", ".join(parts) + "."
+    for t in timers or ():
+        if t.get("phase") == "waiting" and t["at"] > now.timestamp():
+            parts.append(f"switches {t['action']} {_when(t, now)}, in {timespec.span_text(t['at'] - now.timestamp())}")
+        else:
+            parts.append(f"is switching {t['action']} now" + (f": {t['error']}" if t.get("error") else ""))
+    return f"{subject} " + ", and ".join(parts) + "." if parts else ""
 
 
 def render(payload, text, fmt):
@@ -221,9 +363,15 @@ def render(payload, text, fmt):
     return "application/json", json.dumps(dict(payload, say=text), default=str)
 
 
+def _pairs(qs):
+    """parse_qsl without the blank values, except for the timer params: "state=off&in=" (a Siri answer
+    left empty) must be refused, not switch off now."""
+    return [(k, v) for k, v in urllib.parse.parse_qsl(qs, keep_blank_values=True) if v or k.lower() in TIMER_PARAMS]
+
+
 def query(path_qs, body=b"", ctype=""):
     """Parameters from the URL and, for a POST, a form or JSON body."""
-    params = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(path_qs).query, keep_blank_values=False))
+    params = dict(_pairs(urllib.parse.urlsplit(path_qs).query))
     if body:
         if "json" in ctype:
             try:
@@ -240,5 +388,5 @@ def query(path_qs, body=b"", ctype=""):
                 if name and not part.get_filename():
                     params[name] = part.get_payload(decode=True).decode("utf-8", "replace")
         else:
-            params.update(urllib.parse.parse_qsl(body.decode("utf-8", "replace")))
+            params.update(_pairs(body.decode("utf-8", "replace")))
     return params

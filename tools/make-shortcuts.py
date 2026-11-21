@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
 """Makes Siri shortcuts (.shortcut files for the iPhone's Shortcuts app) that control the stove.
 
-    python3 tools/make-shortcuts.py --token TOKEN [--host stove.local] [--out shortcuts]
+    python3 tools/make-shortcuts.py --token=TOKEN [--host stove.local] [--out shortcuts]
 
 The token is on the local dashboard (Online -> API) or: sudo stove-master api-token
+(--token= with "=": a token can start with a dash; STOVE_API_TOKEN=TOKEN works too.)
 The shortcuts made:
 
     Control the stove   Siri asks "What should I do?", the answer goes to /api/command
     Stove on            switch on                        Stove off       switch off
     Stove temperature   asks for a temperature           Stove warmer    one degree warmer
     Stove colder        one degree colder                How is the stove   speaks the state
+                                                                            (and the timers)
+    Stove off later     asks "In how many minutes?"      Stove on at     asks "At what time?"
+    Stove cancel timer  cancels the one-off timers
+
+"Stove off later" and "Stove on at" set a one-off timer: nothing is switched now. "Stove on at"
+uses the at= parameter, so that an answer like "21" is always a time, never 21 degrees.
 
 The iPhone opens only signed shortcut files, and only a Mac can sign them (with the Apple ID
 signed in to it). On a Mac this script signs them itself; then send them to the iPhone with
@@ -122,6 +129,9 @@ def shortcuts(base, token):
         "Stove warmer": fixed(command + "one+degree+warmer", RED, THERMOMETER),
         "Stove colder": fixed(command + "one+degree+colder", BLUE, THERMOMETER),
         "How is the stove": fixed(f"{base}/api/state?format=text", BLUE, QUESTION),
+        "Stove off later": asking("In how many minutes?", "Number", control + "state=off&in=", GREY, POWER),
+        "Stove on at": asking("At what time?", "Text", control + "state=on&at=", ORANGE, POWER),
+        "Stove cancel timer": fixed(control + "cancel=all", GREY, POWER),
     }
 
 

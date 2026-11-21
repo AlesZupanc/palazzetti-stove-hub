@@ -10,9 +10,7 @@ const TEMPLATES = [
 
 function durationText(e) {
   const s = toMin(e.start), en = toMin(e.end);
-  const m = en > s ? en - s : en + 1440 - s;
-  const hh = Math.floor(m / 60), mm = m % 60;
-  return hh && mm ? `${hh} h ${mm} min` : hh ? `${hh} h` : `${mm} min`;
+  return fmtDur(en > s ? en - s : en + 1440 - s);
 }
 
 function weekIntervals(e) {
@@ -70,7 +68,7 @@ Stove.views.schedule = async function viewSchedule(root, arg, alive) {
     const lines = [];
     if (!data.enabled) {
       lines.push(h("div", { class: "notice warn" }, icon("pause", "sm"),
-        h("span", {}, "Paused: nothing is switched automatically until you turn it back on.")));
+        h("span", {}, "Paused: slots are not run until you turn it back on. One-off timers still run.")));
     } else {
       if (info.active) {
         const a = info.active;
@@ -81,6 +79,10 @@ Stove.views.schedule = async function viewSchedule(root, arg, alive) {
         lines.push(h("div", { class: "foot-line" }, icon("clock", "sm"),
           h("span", {}, "Next: ", h("b", {}, `${info.next.day} ${info.next.start}`), ` · ${info.next.name}`)));
       }
+    }
+    // one-off timers (set and changed on the Stove tab); no countdown: this page reads the hub once a minute
+    for (const t of info.timers || []) {
+      lines.push(h("div", { class: "foot-line" }, icon("timer", "sm"), h("span", {}, "Timer: ", h("b", {}, timerWhen(t)))));
     }
     head.replaceChildren(
       h("div", { class: "spread" },

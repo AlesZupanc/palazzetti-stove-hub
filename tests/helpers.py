@@ -1,6 +1,7 @@
 """Shared test helpers: in-memory stove, captured mail, temporary database, SMTP sink."""
 
 import atexit
+import datetime as dt
 import logging
 import os
 import shutil
@@ -169,3 +170,22 @@ class SMTPSink:
     def close(self):
         self.server.shutdown()
         self.server.server_close()
+
+
+MON = dt.date(2026, 10, 5)  # a Monday
+
+
+def at(day_offset, hhmm):
+    """MON + day_offset days at HH:MM (a naive local datetime)."""
+    h, m = map(int, hhmm.split(":"))
+    return dt.datetime.combine(MON + dt.timedelta(days=day_offset), dt.time(h, m))
+
+
+class Clock:
+    """A clock to give a Scheduler: returns .now, which the test sets."""
+
+    def __init__(self, now):
+        self.now = now
+
+    def __call__(self):
+        return self.now

@@ -37,8 +37,8 @@ Events (hub → browser, unrequested):
 | event      | when                                   | data                                  |
 |------------|----------------------------------------|---------------------------------------|
 | `hello`    | right after connecting                 | device id/name, version, who you are  |
-| `status`   | stove status changed (checked every 5 s) | status summary (with `pellets`) + scheduler + probes + `pellet_tank` |
-| `schedule` | a slot or the pause switch changed     | the whole schedule                    |
+| `status`   | stove status changed (checked every 5 s) | status summary (with `pellets`) + scheduler (with `timers`) + probes + `pellet_tank` |
+| `schedule` | a slot or the pause switch changed; a one-off timer was set, cancelled, fired or dropped | the whole schedule (`info.timers`) |
 | `activity` | something was logged                   | the new event                         |
 | `online`   | at home only: cloud connection/links changed | same as `cloud.info`            |
 
@@ -48,8 +48,35 @@ tank size is set, `pellets.tank` is `{size, left, pct, low_pct, low, empty, over
 `{size, low_pct}`. `pellets.refill`, `pellets.level`, `pellets.reset` and `pellets.tank` answer
 with that status.
 
+`scheduler.timers` (in the status, in `schedule.get`'s `info` and in `/api/state`) lists the
+one-off timers, 0 to 2, sorted by time (a hub from before them has no `timers`):
+
+```json
+{"id": 7, "action": "off", "at": 1795384800, "at_iso": "2026-11-21T23:00", "day": "Sat", "time": "23:00",
+ "when": "at 23:00", "setpoint": null, "power": null, "fan": null, "fan_text": null,
+ "by": "Ana", "via": "remote", "set_at": "Sat 21:02", "phase": "waiting", "error": "",
+ "note": "Slot 'Night' switches it on again at 23:30."}
+```
+
+`at` is the epoch of the due minute; `at_iso`, `day`, `time`, `when` and `set_at` are the hub's
+local time, so apps show these strings and never format `at` in the phone's time zone.
+`schedule.get` also has the hub's clock: `hub_time` ("Sat 21:36"), `hub_ts` (its epoch),
+`utc_offset` (minutes) and `utc_changes` (`[epoch, offset]` at each change of summer or winter
+time in the next 8 days, usually `[]`), so an app can turn the hub's wall clock into real time
+and back for a hint ("Turns off at 23:47 · in 3 h") also on the night the clocks change. `when` is
+"at 23:00", "tomorrow at 06:30", "on Sun at 15:00" or "on Sat 28 Nov at 21:00". `setpoint`,
+`power` and `fan` are set only for an on timer that carries them. `phase` is `waiting` until the
+timer's minute, then `running` while it waits for the stove (`error` says why). `note` says what
+the weekly schedule does around the timer, or is "". There is no countdown field: the status is
+sent again only when it changes.
+
 Methods: `status.get`, `stove.action`, `schedule.get`, `schedule.save`,
-`schedule.delete`, `schedule.enable`, `probes.set`, `pellets.refill` (`{}` = filled up,
+`schedule.delete`, `schedule.enable`, `timer.set` (`{action: "on"|"off", in: minutes 1–1440 |
+at: "HH:MM" (the next one) or "YYYY-MM-DDTHH:MM", for?: minutes 1–1440, setpoint?, power?,
+fan?, check?}`; answers with the status plus `timers_set` and `timers_replaced`; 409 while the hub's
+clock is not set; `check: true` only checks it, sets nothing and answers `{}`), `timer.cancel` (`{id?, action?: "on"|"off"|"all"}`, by id, else by kind, else all;
+answers with the status plus `timers_cancelled`, `[]` when nothing matched, which is not an
+error), `probes.set`, `pellets.refill` (`{}` = filled up,
 `{"added": kg}` = some put in), `pellets.level` (`{"pct": 0..100}`: how full the tank is
 now), `pellets.tank` (`{"size": kg or null, "low_pct": 0..90}`),
 `pellets.reset` (the old name of a full refill), `events.list`,
@@ -121,6 +148,35 @@ POST http://127.0.0.1/api/control             X-Stove-Token: <local token>
 The commands go one by one in that order (settings, then on/off) and stop at the
 first one that fails. The names in `done` are `setpoint`, `power` (the fire
 power level), `fan`, `on` and `off`.
+
+One-off timers use the same URL with `in=` or `at=` (and `state=on|off`; nothing
+is switched now), `for=` and `cancel=on|off|all` (README, "Local API"). A blank
+`in=`, `at=`, `for=` or `cancel=` is a 400. They go to the hub's `timer.set` and
+`timer.cancel` with the same actor, `cancel` first:
+
+```
+POST http://127.0.0.1:8080/api/control        X-Stove-Token: <local token>
+     state=off&in=2h
+-> 200 {"ok": true, "done": [], "timers_set": [<timer>], "timers_replaced": [],
+        "timers_cancelled": [], "state": {...}, "say": "OK, switching off at 23:00, in 2 hours."}
+   409 the hub's clock is not set yet (nothing was sent)
+```
+
+`timers_set`, `timers_replaced` and `timers_cancelled` (timers as in section 1)
+are in the reply only when the request had a timer or `cancel`; `state` does not
+repeat them. `done` still lists only the stove commands sent now, so
+`state=on&for=2h` gives `"done": ["on"]` and one off timer in `timers_set`.
+`say` is meant to be spoken, so its times read differently from `when`: a timer
+two or more days ahead is "at 06:30 on Monday, in 1 day 9 hours" (from a day
+on, days and whole hours), and a replaced one "instead of tomorrow at 06:30".
+The stove values are checked first, also those that go with an on timer (a wrong
+one is a 400 that sets and cancels no timer). Then the cancels go, then the timers (off before on), then the stove
+commands, so a timer the hub refuses (an on and an off timer at the same minute)
+switches nothing. When a stove command fails after a timer or a `cancel`, the
+timers stay as they now are, the error reply also has the three timer keys, and
+`say` starts with what was done and names what failed: "Switching off at 23:00,
+in 2 hours, but switching on failed: <error>" or "Both timers are cancelled, but
+switching off failed: <error>".
 
 ## 3. End-to-end encryption (browser ⇄ hub through the VPS)
 
@@ -250,8 +306,11 @@ deliver it (`{"t":"push", "sub", "body"}`); the VPS adds the VAPID signature
 VPS and the push service only see ciphertext.
 
 Notifications: stove alarm, schedule problems (stove did not light, could not
-switch off), Connection Box unreachable, a new account added the stove, and,
-if wanted, the schedule switching the stove on and off.
+switch off), one-off timer problems ("Stove timer: the stove did not start",
+"… the stove could not be switched on", "… could not switch the stove off",
+"… missed"), Connection Box unreachable, a new account added the stove, and,
+if wanted (category `schedule`), the schedule switching the stove on and off
+("Schedule: stove on/off") and a one-off timer doing so ("Timer: stove on/off").
 
 On iPhone and iPad (iOS 16.4+) notifications only work for the web app added
 to the home screen (Share → Add to Home Screen).

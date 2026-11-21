@@ -239,6 +239,7 @@ main.bare { padding-bottom: 40px; }
 .seg.c5 { grid-template-columns: repeat(5, 1fr); }
 .seg.c4 { grid-template-columns: repeat(4, 1fr); }
 .seg.c3 { grid-template-columns: repeat(3, 1fr); }
+.seg.c2 { grid-template-columns: repeat(2, 1fr); }
 .seg.c7 { grid-template-columns: repeat(7, 1fr); gap: 6px; }
 .seg button {
   appearance: none; font: inherit; font-weight: 650; font-size: 15px; min-height: 46px; padding: 0 4px;
@@ -330,6 +331,18 @@ main.bare { padding-bottom: 40px; }
 .notice.cool { background: var(--cool-soft); color: var(--cool); }
 .updated { display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--muted); margin-top: 14px; }
 .updated .icon-btn { width: 30px; height: 30px; }
+/* one-off timers: a neutral row each (tinted rows looked like alarms) */
+.timers .notice { align-items: center; margin-top: 10px; }
+.notice.timer-on > svg.i { color: var(--accent); }
+.notice.timer-off > svg.i { color: var(--cool); }
+.timer-text {
+  appearance: none; border: 0; background: none; font: inherit; color: inherit; text-align: left; padding: 0;
+  cursor: pointer; flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px;
+}
+.timer-text b { color: var(--fg); font-weight: 650; }
+.timer-text .small { color: var(--muted); }
+.timer-text .left { white-space: nowrap; }   /* only the countdown: a long error must wrap */
+.sheet .later { border-top: 1px solid var(--line); margin-top: 18px; padding-top: 14px; }
 
 /* ------------------------------------------------------------ thermostat dial */
 .dial-wrap { display: grid; place-items: center; }

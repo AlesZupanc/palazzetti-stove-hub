@@ -23,7 +23,9 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import __version__, urlapi, voice, ws
-from .api import Client
+from .api import CLOCK_NOT_SET, Client
+from .scheduler import TIMER_SETTINGS, timer_settings
+from .stove import validate_command
 
 log = logging.getLogger("lan")
 
@@ -43,6 +45,7 @@ CONTENT_TYPES = {
     ".webmanifest": "application/manifest+json",
     ".json": "application/json",
 }
+TIMER_KEYS = ("timers_set", "timers_replaced", "timers_cancelled")    # in the reply, not in its "state"
 SECURITY_HEADERS = (
     ("X-Content-Type-Options", "nosniff"),
     ("Referrer-Policy", "no-referrer"),
@@ -252,6 +255,7 @@ class Handler(BaseHTTPRequestHandler):
         ip = self.client_ip()
         fmt = "json"
         done = []           # the commands that went through, also in an error reply
+        commands, results, now, sent, failed = [], [], None, [], None
         try:
             body = b""
             if self.command == "POST":
@@ -261,9 +265,10 @@ class Handler(BaseHTTPRequestHandler):
                 body = self.rfile.read(length) if length else b""
             params = urlapi.query(self.path, body, self.headers.get("Content-Type", ""))
             fmt = "text" if params.get("format", "").lower() == "text" else "json"
+            now = hub.scheduler.clock()
             if path == "/api/state":
                 state = hub.read_status()
-                text = urlapi.describe_state(state, hub.probes(), hub.device_name)
+                text = urlapi.describe_state(state, hub.probes(), hub.device_name, now)
                 ctype, out = urlapi.render({"ok": not state.get("error"), "state": state}, text, fmt)
                 return self._send(200, out, ctype, [("Cache-Control", "no-store")])
             local = self.local_program() and self.server.local_token.matches(params, self.headers)
@@ -271,37 +276,89 @@ class Handler(BaseHTTPRequestHandler):
                 log.warning("API: wrong or missing token from %s", ip)
                 raise urlapi.APIError(401, "Wrong or missing secret token. It is on the local dashboard: "
                                            "Online, API (or: sudo stove-master api-token).")
-            wants_state = False
+            wants = False         # True: the state is spoken back; "timer": only the timers
             if path == "/api/command":
                 # a sentence, e.g. dictated to a Siri shortcut: "turn on and set the temperature to 23"
                 spoken = (params.get("text") or params.get("q") or params.get("command") or "")[:300]
                 try:
-                    commands, wants_state = voice.parse(spoken, lambda: hub.read_status().get("setpoint"))
+                    commands, wants = voice.parse(spoken, lambda: hub.read_status().get("setpoint"), now)
                 except voice.NotUnderstood as e:
                     log.info("API: did not understand %r from %s", spoken, ip)
                     raise urlapi.APIError(400, voice.sorry(spoken, e)) from None
             else:
-                commands = urlapi.parse_commands(params)
+                commands = urlapi.parse_commands(params, now)
+            if any(action == "timer" for action, _ in commands) and not hub.scheduler.clock_ok:
+                raise urlapi.APIError(409, CLOCK_NOT_SET)         # before anything is sent
+            timed = any(action in ("timer", "cancel") for action, _ in commands)
+            for action, value in commands if timed else ():
+                try:                            # before the timers: a wrong value sets or cancels none
+                    if action == "timer":       # (also the values that go with an on timer)
+                        timer_settings(value.get("action"), {k: value.get(k) for k in TIMER_SETTINGS})
+                    elif action != "cancel":
+                        validate_command(action, value)
+                except ValueError as e:
+                    raise urlapi.APIError(400, str(e)) from None
             who = urlapi.local_actor(self.headers) if local else f"API ({ip})"
             client = Client("api", who, lambda obj: None, ip=ip)
-            state = None
-            for action, value in commands:
-                reply = hub.handle(client, {"id": 1, "m": "stove.action", "p": {"action": action, "value": value}})
+
+            def call(msg):
+                reply = hub.handle(client, msg)
                 if "e" in reply:
-                    raise urlapi.APIError(reply.get("code") if reply.get("code") in (400, 502) else 500, reply["e"])
-                state = reply["r"]
-                done.append(action)
-            text = urlapi.describe_done(commands) if commands else ""
-            if wants_state:
+                    raise urlapi.APIError(reply.get("code") if reply.get("code") in (400, 409, 502) else 500,
+                                          reply["e"])
+                return reply
+
+            # The cancels first, then the timers (off before on, so an on timer knows the off timer that
+            # ends it), then the stove commands (in their order): a timer the hub refuses (another timer at
+            # that minute) switches nothing, and "on for 2 hours" never leaves the stove burning without
+            # its off timer. results: what each command answered; sent: the ones that went through.
+            def order(i):
+                action, value = commands[i]
+                return 0 if action == "cancel" else (1 if value["action"] == "off" else 2) if action == "timer" else 3
+
+            state, results = None, [None] * len(commands)
+            for i in sorted(range(len(commands)), key=order):
+                action, value = commands[i]
+                failed = commands[i]
+                if action == "timer":
+                    msg = {"id": 1, "m": "timer.set", "p": value}
+                elif action == "cancel":
+                    msg = {"id": 1, "m": "timer.cancel", "p": {} if value == "all" else {"action": value}}
+                else:
+                    msg = {"id": 1, "m": "stove.action", "p": {"action": action, "value": value}}
+                reply = call(msg)
+                sent.append(i)
+                if msg["m"] == "stove.action":
+                    state = reply["r"]
+                    done.append(action)       # only the stove commands (programs read it)
+                else:
+                    state = {k: v for k, v in reply["r"].items() if k not in TIMER_KEYS}
+                    results[i] = reply["r"]
+            text = urlapi.describe_done(commands, results, now) if commands else ""
+            if wants is True:
                 state = state or hub.read_status()
-                text = (text + " " + urlapi.describe_state(state, hub.probes(), hub.device_name)).strip()
-            ctype, out = urlapi.render({"ok": True, "done": done, "state": state}, text, fmt)
+                text = (text + " " + urlapi.describe_state(state, hub.probes(), hub.device_name, now)).strip()
+            elif wants == "timer":
+                state = state or hub.read_status()
+                said = urlapi.describe_timers((state.get("scheduler") or {}).get("timers"), now, hub.device_name)
+                text = (text + " " + (said or "No timer is set.")).strip()
+            payload = {"ok": True, "done": done}
+            if timed:
+                for key in TIMER_KEYS:
+                    payload[key] = [t for r in results if r for t in r.get(key, [])]
+            payload["state"] = state
+            ctype, out = urlapi.render(payload, text, fmt)
             self._send(200, out, ctype, [("Cache-Control", "no-store")])
         except urlapi.APIError as e:
-            payload = {"ok": False, "error": str(e)}
+            payload, text = {"ok": False, "error": str(e)}, str(e)
             if path != "/api/state":
                 payload["done"] = done      # e.g. ["setpoint"] when the fan then failed: those stay done
-            ctype, out = urlapi.render(payload, str(e), fmt)
+                if any(r is not None for r in results):     # a timer was set or cancelled before that
+                    for key in TIMER_KEYS:
+                        payload[key] = [t for r in results if r for t in r.get(key, [])]
+                    text = urlapi.describe_failed([commands[i] for i in sorted(sent)],
+                                                  [results[i] for i in sorted(sent)], now, text, failed)
+            ctype, out = urlapi.render(payload, text, fmt)
             self._send(e.status, out, ctype, [("Cache-Control", "no-store")])
 
     # -- WebSocket ---------------------------------------------------------------

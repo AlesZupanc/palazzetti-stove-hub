@@ -138,7 +138,7 @@ const Push = {
         report(await Push.share(st));
       } catch (e) { toast(e.message, "bad"); }
       input.disabled = false;
-    }, "When the schedule switches the stove on or off");
+    }, "When the schedule or a timer switches the stove on or off");
     const main = toggle(on, async (value, input) => {
       input.disabled = true;
       try {
@@ -163,7 +163,7 @@ const Push = {
       h("div", { class: "setting" }, h("div", {}, h("b", {}, "On this device"),
         h("div", { class: "small muted" }, "Alarms, a stove that does not light, a hub that goes offline, pellets running low, new accounts.")), main),
       on ? h("div", { class: "setting" }, h("div", {}, h("b", {}, "Schedule"),
-        h("div", { class: "small muted" }, "Also when the schedule switches the stove on or off.")), sched) : null,
+        h("div", { class: "small muted" }, "Also when the schedule or a timer switches the stove on or off.")), sched) : null,
       on ? h("button", {
         class: "btn sm mt", type: "button",
         onclick: async () => {

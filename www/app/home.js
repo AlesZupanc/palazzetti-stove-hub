@@ -1,5 +1,5 @@
 "use strict";
-/* Home screen: stove status, power, thermostat dial, flame power, room fan,
+/* Home screen: stove status, power, one-off timers, thermostat dial, flame power, room fan,
    today's schedule, the temperature probes and the pellet tank. */
 
 const FLAME_SVG = `<svg class="flame" viewBox="0 0 64 64" aria-hidden="true" focusable="false">
@@ -44,6 +44,16 @@ function levelPicker(pct, kgOf) {
 }
 const NEEDS_UPDATE = "The stove's hub needs an update for this (with auto-update on it updates itself within minutes).";
 
+/* What timer.set did, in the hub's words: "Timer set: off at 23:00 (instead of 22:30)". */
+function timerToast(j) {
+  const set = j.timers_set || [];
+  if (set.length > 1) return `Timers set: ${set.map(timerWhen).join(", ")}`;
+  if (!set.length) return "Timer set";
+  const t = set[0], r = (j.timers_replaced || []).find(x => x.action === t.action && x.at !== t.at);
+  const was = r && (r.at_iso.slice(0, 10) === t.at_iso.slice(0, 10) ? r.time : `${r.day} ${r.time}`);
+  return `Timer set: ${timerWhen(t)}` + (r ? ` (instead of ${was})` : "");
+}
+
 function stovePhase(S) {
   if (!S) return "unknown";
   if (S.alarm) return "alarm";
@@ -63,6 +73,12 @@ function probeName(S, key) {
 Stove.views[""] = async function viewHome(root, arg, alive) {
   let S = null, sched = null, lastFetch = 0, failed = null;
   const busy = {};        // action -> value being sent
+  // The timers as the hub has them: from the status, or from its error reply when the box did not answer
+  // at load (S is null then); [] from a hub without timers.
+  const hubTimers = () => {
+    const info = S ? S.scheduler : sched && sched.info;
+    return info && Array.isArray(info.timers) ? info.timers : [];
+  };
   const screen = h("div", { class: "screen" });
   screen.append(h("div", { class: "grid2" },
     h("div", { class: "col" },
@@ -83,18 +99,78 @@ Stove.views[""] = async function viewHome(root, arg, alive) {
     const stats = h("div", { class: "hero-stats" });
     const steps = h("div", { class: "steps", hidden: true });
     const notice = h("div", { class: "notice", hidden: true });
+    // (aria-live off: the countdown is not read out again every few seconds)
+    const timers = h("div", { class: "timers", "aria-live": "off", hidden: true });
     const updatedText = h("span");
     const updated = h("div", { class: "updated" }, icon("clock", "sm"), updatedText,
       h("button", { class: "icon-btn", type: "button", "aria-label": "Refresh", onclick: () => refresh(true) },
         icon("refresh", "sm")));
     btn.addEventListener("click", togglePower);
     el.append(h("div", { class: "hero-top" }, flameBox, h("div", { class: "hero-text" }, state, sub), btn),
-      stats, steps, notice, updated);
+      stats, timers, steps, notice, updated);
     let flameShown = null;
 
     function stat(iconName, k, v, unit) {
       return h("div", { class: "stat" }, h("div", { class: "k" }, icon(iconName), k),
         h("div", { class: "v num" }, v, unit ? h("small", {}, unit) : null));
+    }
+
+    /* One row per one-off timer: when, a countdown, its settings and what the schedule does around
+       it; tap it to change it. The rows are kept per timer, so a focused button keeps the focus. */
+    const timerRows = new Map();
+    function timerRow(t) {
+      const head = h("b"), left = h("span", { class: "muted left", id: `timer-${t.id}-left` });
+      const facts = h("span", { class: "small", id: `timer-${t.id}-facts` });
+      // (the label names it; the countdown, settings and note are read as its description)
+      const text = h("button", { class: "timer-text", type: "button", "aria-describedby": `${left.id} ${facts.id}`,
+                                 onclick: () => editTimer({ timer: row.t }) },
+        h("span", {}, head, " ", left), facts);           // (the line may break before the countdown)
+      const cancel = h("button", { class: "link-btn push-end", type: "button", onclick: () => cancelTimer(row) }, "Cancel");
+      const row = { t, cancel, draw, el: h("div", { class: "notice timer-" + t.action }, icon("timer", "sm"), text, cancel) };
+      function draw(nt) {
+        row.t = nt;
+        const sec = nt.at - Date.now() / 1000;
+        const name = timerWhen(nt).replace(/^./, c => c.toUpperCase());     // "On Tue at 06:30"
+        head.textContent = name.replace(/ (\d\d:\d\d)$/, "\u00a0$1");      // (the time stays with its "at")
+        left.textContent = "· " + (fmtIn(sec) || "now");
+        text.setAttribute("aria-label", "Change the timer: " + name);
+        cancel.setAttribute("aria-label", "Cancel the timer: " + name);
+        const status = nt.phase === "running" && nt.error ? nt.error
+          : nt.phase === "running" || sec <= 0 ? (nt.action === "on" ? "Switching on now…" : "Switching off now…")
+          : nt.note;
+        facts.textContent = [nt.setpoint != null ? fmtTemp(nt.setpoint) + "°" : null,
+          nt.power != null ? "power " + nt.power : null, nt.fan_text != null ? "fan " + nt.fan_text : null, status]
+          .filter(Boolean).join(" · ");
+        facts.hidden = !facts.textContent;
+      }
+      draw(t);
+      return row;
+    }
+    function drawTimers() {
+      const T = hubTimers();      // (also when the box did not answer at load: Change and Cancel need only the hub)
+      timers.hidden = !T.length;
+      const rows = T.map(t => {
+        let row = timerRows.get(t.id);
+        if (row) row.draw(t);
+        else timerRows.set(t.id, row = timerRow(t));
+        return row.el;
+      });
+      for (const id of [...timerRows.keys()]) if (!T.some(t => t.id === id)) timerRows.delete(id);
+      if (rows.length !== timers.children.length || rows.some((r, i) => timers.children[i] !== r)) timers.replaceChildren(...rows);
+    }
+    async function cancelTimer(row) {
+      const focused = row.el.contains(document.activeElement);    // (the row may go before the answer comes)
+      row.cancel.disabled = true;     // no question asked: it is quickly set again
+      try {
+        const j = await rpc("timer.cancel", { id: row.t.id });
+        if (!alive()) return;
+        gotStatus(j);
+        if (focused && !row.el.isConnected) (timers.querySelector(".timer-text") || btn).focus();
+        toast((j.timers_cancelled || []).length ? "Timer cancelled" : "That timer has already run");
+      } catch (e) {
+        toast(e.code === 404 ? NEEDS_UPDATE : e.message, "bad");
+      }
+      row.cancel.disabled = false;
     }
 
     function update() {
@@ -166,6 +242,7 @@ Stove.views[""] = async function viewHome(root, arg, alive) {
           S.pellets && S.pellets.tank ? stat("bag", "Pellets left", String(S.pellets.tank.pct), "%")
             : stat("bag", "Pellets", S.pellets ? fmtKg(S.pellets.used) : "–", "kg"));
       }
+      drawTimers();
       updatedText.textContent = lastFetch ? `Updated ${timeAgo(lastFetch)}` : "Loading…";
       if (failed && S) updatedText.textContent += " · " + failed.message;
     }
@@ -712,14 +789,296 @@ Stove.views[""] = async function viewHome(root, arg, alive) {
   async function togglePower() {
     const phase = stovePhase(S);
     const turnOff = phase === "running" || phase === "igniting";
-    const ok = await confirmSheet(turnOff
+    if (await powerSheet(turnOff, phase)) act(turnOff ? "off" : "on");
+  }
+
+  /* The question before switching (as confirmSheet), and below it "Or turn it off later": chips that
+     set a one-off timer instead. Resolves true for "now". */
+  function powerSheet(turnOff, phase) {
+    const q = turnOff
       ? { title: "Turn the stove off?", text: "The fire burns out and the stove cools down for a while before it can be lit again.",
           ok: "Turn off", danger: true, iconName: "power" }
       : { title: "Turn the stove on?", text: phase === "shutdown"
             ? "It is still cooling down, so it may only light once that has finished."
             : "It runs through its ignition steps for a few minutes before it burns.",
-          ok: "Turn on", iconName: "flame" });
-    if (ok) act(turnOff ? "off" : "on");
+          ok: "Turn on", iconName: "flame" };
+    return new Promise(resolve => {
+      let answer = false;
+      sheet(q.title, (panel, close) => {
+        panel.append(
+          h("div", { class: "confirm-icon" + (q.danger ? " bad" : "") }, icon(q.iconName)),
+          h("h2", { class: "sheet-title" }, q.title),
+          h("p", { class: "sheet-text" }, q.text),
+          h("div", { class: "btns" },
+            h("button", { class: "btn", type: "button", onclick: () => close() }, "Cancel"),
+            h("button", { class: "btn " + (q.danger ? "danger solid" : "primary"), type: "button",
+                          onclick: () => { answer = true; close(); } }, q.ok)),
+          ...(timersOk(S) ? [later(close)] : []));      // (append() would write "null")
+      }, { noHead: true, onClose: () => resolve(answer) });
+    });
+
+    function later(close) {
+      const action = turnOff ? "off" : "on";
+      const onAt = turnOff ? null : timerPrefs().on_at;
+      const items = onAt ? [["at", "At " + onAt], [60, "1 h"], [120, "2 h"], ["other", "Other…"]]
+        : [[30, "30 min"], [60, "1 h"], [120, "2 h"], ["other", "Other…"]];
+      const err = h("div", { class: "err" });
+      const chips = segmented(items, null, pick, "c4");
+      async function pick(v) {
+        if (v === "other") { editTimer({ action }); return; }     // (closes this sheet: nothing now)
+        err.textContent = "";
+        chips.draw(null, v);
+        try {
+          const j = await rpc("timer.set", v === "at" ? { action: "on", at: onAt } : { action, in: v });
+          if (!alive()) return;
+          gotStatus(j);
+          close();
+          toast(timerToast(j));
+        } catch (e) {
+          err.textContent = e.code === 404 ? NEEDS_UPDATE : e.message;
+          chips.draw(null);
+        }
+      }
+      return h("div", { class: "later" },
+        h("div", { class: "section-title" }, icon("timer", "sm"), turnOff ? "Or turn it off later" : "Or turn it on later"),
+        S.scheduler.clock_ok ? chips
+          : h("p", { class: "small muted" }, "Timers can be set once the hub's clock is set (a few minutes after it starts)."),
+        err);
+    }
+  }
+
+  /* A one-off timer: switch the stove on or off once, after a while or at a time of the hub's clock.
+     {action} makes a new one, {timer} changes that one. */
+  function editTimer({ action, timer }) {
+    const t = timer || null;
+    let what = t ? t.action : action || (["running", "igniting"].includes(stovePhase(S)) ? "off" : "on");
+    let mode = t ? "at" : what === "off" ? "in" : "at";
+    let mins = 120, back = 0, withTemp = !!(t && t.setpoint != null);
+    let temp = t && t.setpoint != null ? Number(t.setpoint) : S && S.setpoint != null ? Number(S.setpoint) : 21;
+    let hubMin = null, fetchedAt = 0, typed = !!t, picked = !!t, tick = null, hubTs = null, tz = null;
+    // the hub's clock now, in minutes after midnight with a fraction (the phone may be in another time
+    // zone, but zones differ by whole minutes: the seconds are the phone's)
+    const hubNow = () => hubMin == null ? null : (hubMin + (Date.now() - fetchedAt) / 60000) % 1440;
+    // With the hub's UTC offset and its changes (schedule.get), the hub's wall clock turns into real time
+    // and back exactly, also on the nights the clocks change; the countdowns count from the hub's clock.
+    // (A hub from before them sends none: then all goes by the wall clock.)
+    const hubEpoch = () => hubTs + (Date.now() - fetchedAt) / 1000;
+    const offAt = e => tz.changes.reduce((o, [at, off]) => e >= at ? off : o, tz.offset);
+    const toWall = e => Math.floor(e / 60) + offAt(e);          // epoch s -> wall minutes, read as if UTC
+    const toEpoch = w => {                                       // wall minutes -> epoch s, as the hub reads it:
+      const offs = [...new Set([tz.offset, ...tz.changes.map(c => c[1])])];    // a time that comes twice is
+      const ok = offs.filter(o => offAt((w - o) * 60) === o).map(o => (w - o) * 60);  // the first one, a time
+      return ok.length ? Math.min(...ok) : (w - Math.min(...offs)) * 60;       // in the gap the hour after
+    };
+    const inText = sec => fmtIn(sec) || "in less than a minute";
+    // A timer that is changed keeps its date (one set for Tuesday by a URL stays on Tuesday), unless the
+    // new time is a step of up to 6 h over midnight: "tomorrow at 00:05" changed to 23:30 is tonight.
+    // Dates and "passed" go by the hub's wall clock, as the hub reads the time it is sent, also on the
+    // night the clocks change. -> {at, iso, day}, or null when that has passed (then it is the next such
+    // time, as for a new timer).
+    const wall = iso => {                         // "2026-11-21T06:30" -> minutes, read as if UTC
+      const [y, mo, dd] = iso.slice(0, 10).split("-").map(Number);
+      return Date.UTC(y, mo - 1, dd) / 60000 + toMin(iso.slice(11, 16));
+    };
+    const keptAt = v => {
+      if (!t) return null;
+      let d = toMin(v) - toMin(t.time);
+      if (Math.abs(d) >= 1080) d -= Math.sign(d) * 1440;
+      const target = wall(t.at_iso) + d;
+      if (tz) {
+        const at = toEpoch(target), now = hubEpoch();
+        if (at <= now) return null;
+        const w = toWall(at), date = new Date(w * 60000);     // ("02:30" in the spring gap: 03:30, as the hub sets it)
+        return { at, iso: date.toISOString().slice(0, 16), time: hhmm(w % 1440),
+                 day: dayName(Math.floor(w / 1440) - Math.floor(toWall(now) / 1440), date) };
+      }
+      const est = wall(t.at_iso) - (t.at - Date.now() / 1000) / 60;     // the hub's wall clock now ...
+      const m = hubNow();                                              // ... moved by a clock change between
+      const now = m == null ? est : est + ((m - est) % 1440 + 2160) % 1440 - 720;
+      if (target <= now) return null;
+      const date = new Date(target * 60000);
+      return { at: d >= 0 ? t.at + d * 60 : Date.now() / 1000 + (target - now) * 60,
+               iso: date.toISOString().slice(0, 16), day: dayName(Math.floor(target / 1440) - Math.floor(now / 1440), date) };
+    };
+    // "today", "tomorrow", "on Tue" or "on Sat 28 Nov" (as the hub says it); days: from the hub's date
+    const dayName = (days, date) => {
+      const wd = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][date.getUTCDay()];
+      const month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][date.getUTCMonth()];
+      return days <= 0 ? "today" : days === 1 ? "tomorrow" : days <= 6 ? `on ${wd}` : `on ${wd} ${date.getUTCDate()} ${month}`;
+    };
+    // the timer is switching now (or has run and gone): saving its time unchanged would make it tomorrow's
+    const switching = v => t && !keptAt(v) && (v === t.time || !hubTimers().some(x => x.id === t.id));
+    const hhmm = m => `${String(Math.floor(m / 60) % 24).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+    const defaultAt = () => what === "on" ? timerPrefs().on_at || "06:30"
+      : hubNow() == null ? "" : hhmm(Math.ceil((hubNow() + 120) / 15) * 15 % 1440);
+
+    sheet(t ? "Change timer" : "Timer", (panel, close) => {
+      const err = h("div", { class: "err" });
+      const hint = h("div", { class: "time-hint" });
+      const whatSeg = t ? null : segmented([["off", "Turn off"], ["on", "Turn on"]], what, v => {
+        what = v;
+        if (!picked) mode = what === "off" ? "in" : "at";
+        if (!typed) at.value = defaultAt();
+        draw();
+      }, "c2");
+      const modeSeg = segmented([["in", "After"], ["at", "At a time"]], mode, v => { mode = v; picked = true; draw(); }, "c2");
+      const durVal = h("div", { class: "big num" });
+      const quick = segmented([[30, "30 min"], [60, "1 h"], [120, "2 h"], [180, "3 h"]], mins, v => { mins = v; draw(); }, "c4");
+      const longer = d => () => { mins = Math.min(1440, Math.max(15, mins + d)); draw(); };
+      const afterBox = h("div", { class: "field" },       // (spaced like the Time field)
+        h("div", { class: "stepper" },
+          h("button", { class: "round-btn", type: "button", "aria-label": "Shorter", onclick: longer(-15) }, icon("minus")),
+          durVal,
+          h("button", { class: "round-btn", type: "button", "aria-label": "Longer", onclick: longer(15) }, icon("plus"))),
+        h("div", { class: "mt" }, quick));
+      const at = h("input", { type: "time", required: true, step: "60", value: t ? t.time : defaultAt() });
+      at.addEventListener("input", () => { typed = true; draw(); });
+      const atBox = field("Time", at);
+      const tempVal = h("div", { class: "big num" });
+      const warmer = d => () => { temp = Math.min(40, Math.max(5, Math.round((temp + d) * 2) / 2)); draw(); };
+      const tempBox = h("div", { class: "stepper" },
+        h("button", { class: "round-btn", type: "button", "aria-label": "Lower", onclick: warmer(-0.5) }, icon("minus")),
+        tempVal,
+        h("button", { class: "round-btn", type: "button", "aria-label": "Raise", onclick: warmer(0.5) }, icon("plus")));
+      const backSeg = t ? null : segmented([[0, "No"], [60, "1 h"], [120, "2 h"], [180, "3 h"]], back,
+        v => { back = v; draw(); }, "c4");
+      const onBox = h("div", {},
+        h("div", { class: "setting" }, h("b", {}, "Also set the temperature"),
+          toggle(withTemp, on => { withTemp = on; draw(); }, "Also set the temperature")),
+        tempBox,
+        backSeg ? h("div", { class: "section-title" }, icon("power", "sm"), "Turn off again after") : null, backSeg);
+      const replaces = h("p", { class: "small muted" });
+      const saveBtn = h("button", { class: "btn primary", type: "submit" }, t ? "Save" : "Set timer");
+
+      function hintText() {
+        const now = hubNow();
+        if (now == null) return "…";
+        const verb = what === "on" ? "Turns on" : "Turns off";
+        const nowW = tz && toWall(hubEpoch());
+        let start, startE = null, text;
+        if (mode === "in" && tz) {
+          startE = Math.round((hubEpoch() + mins * 60) / 60) * 60;    // (the hub rounds to the nearest minute)
+          const w = toWall(startE);
+          text = `${verb} ${Math.floor(w / 1440) > Math.floor(nowW / 1440) ? "tomorrow " : ""}at ${hhmm(w % 1440)}`;
+        } else if (mode === "in") {
+          start = Math.round(now + mins);
+          text = `${verb} ${start >= 1440 ? "tomorrow " : ""}at ${hhmm(start)}`;
+        } else {
+          if (!at.value) return "";
+          const v = at.value.slice(0, 5), kept = keptAt(v);
+          if (switching(v)) return hubTimers().some(x => x.id === t.id)
+            ? (what === "on" ? "Switching on now…" : "Switching off now…") : "That timer has already run.";
+          if (kept) {
+            const day = what === "on" ? kept.day.replace(/^on /, "") : kept.day;
+            return `${verb} ${day} at ${kept.time || v} · ${inText(kept.at - (tz ? hubEpoch() : Date.now() / 1000))}`;
+          }
+          if (tz) {                                 // the next such time on the hub's clock
+            let target = nowW - nowW % 1440 + toMin(v);
+            if (target <= nowW) target += 1440;
+            startE = toEpoch(target);
+            const w = toWall(startE);               // ("02:30" in the spring gap: 03:30, as the hub says)
+            text = `${verb} ${target >= nowW - nowW % 1440 + 1440 ? "tomorrow" : "today"} at ${hhmm(w % 1440)}`
+              + ` · ${inText(startE - hubEpoch())}`;
+          } else {
+            const diff = (toMin(v) - Math.floor(now) + 1440) % 1440 || 1440;
+            start = Math.floor(now) + diff;
+            text = `${verb} ${start >= 1440 ? "tomorrow" : "today"} at ${v} · in ${fmtDur(diff)}`;
+          }
+        }
+        const off = startE != null ? toWall(startE + back * 60) % 1440 : start + back;
+        return what === "on" && back ? `${text}, off at ${hhmm(off)}` : text;
+      }
+      function draw() {
+        if (whatSeg) whatSeg.draw(what);
+        modeSeg.draw(mode);
+        afterBox.hidden = mode !== "in";
+        atBox.hidden = mode !== "at";
+        durVal.textContent = fmtDur(mins);
+        quick.draw(mins);
+        hint.textContent = hintText();
+        onBox.hidden = what !== "on";
+        tempBox.hidden = !withTemp;
+        tempVal.textContent = `${fmtTemp(temp)}°`;
+        if (backSeg) backSeg.draw(back);
+        // a new timer replaces the one of its kind (and "turn off again" the off timer)
+        const kinds = t ? [] : what === "on" && back ? ["on", "off"] : [what];
+        const old = kinds.map(a => (timersOk(S) ? S.scheduler.timers : []).find(x => x.action === a)).filter(Boolean);
+        replaces.textContent = old.map(o => `This replaces the ${o.action} timer ${o.when}.`).join(" ");
+        replaces.hidden = !old.length;
+      }
+
+      async function send(params, button, done) {
+        err.textContent = "";
+        button.disabled = true;
+        try {
+          const j = await rpc(params ? "timer.set" : "timer.cancel", params || { id: t.id });
+          if (params && params.action === "on" && params.at) saveTimerPrefs({ on_at: params.at.slice(-5) });
+          if (!alive()) return;
+          gotStatus(j);
+          close();
+          toast(done(j));
+        } catch (e) {
+          err.textContent = e.code === 404 ? NEEDS_UPDATE : e.message;
+          button.disabled = false;
+        }
+      }
+      const form = h("form", {
+        novalidate: true,
+        onsubmit: ev => {
+          ev.preventDefault();
+          if (mode === "at" && !at.value) { err.textContent = "Pick a time."; return; }
+          const p = { action: what };
+          if (mode === "in") p.in = mins;
+          else {
+            const v = at.value.slice(0, 5), kept = keptAt(v);
+            if (switching(v)) {
+              err.textContent = hubTimers().some(x => x.id === t.id)
+                ? "This timer is switching now. Delete it, or pick a later time." : "That timer has already run.";
+              return;
+            }
+            p.at = kept ? kept.iso : v;      // "2026-11-24T07:00" keeps the day
+          }
+          if (what === "on") {
+            if (withTemp) p.setpoint = temp;
+            if (t && t.power != null) p.power = t.power;      // set by a URL or Siri: kept as they are
+            if (t && t.fan != null) p.fan = t.fan;
+            if (!t && back) p.for = back;
+          }
+          send(p, saveBtn, timerToast);
+        },
+      },
+        h("p", { class: "sheet-text" }, "Switches the stove on or off once, at the time you pick. The weekly schedule "
+          + "keeps running, and timers also run while it is paused."),
+        whatSeg,
+        h("div", { class: "section-title" }, icon("clock", "sm"), "When"), modeSeg,
+        h("div", { class: "mt" }, afterBox, atBox), hint,
+        onBox,
+        t ? h("p", { class: "small muted" }, `Set by ${t.by || "unknown"}`
+          + `${t.via === "remote" ? " (online)" : t.via === "lan" ? " (at home)" : ""}${t.set_at ? ` on ${t.set_at}` : ""}`) : null,
+        t ? h("button", { class: "link-btn danger-link", type: "button",
+                          onclick: ev => send(null, ev.currentTarget,
+                            j => (j.timers_cancelled || []).length ? "Timer cancelled" : "That timer has already run") },
+          "Delete this timer") : null,
+        replaces, err,
+        h("div", { class: "sheet-foot" },
+          h("button", { class: "btn", type: "button", onclick: () => close() }, "Cancel"), saveBtn));
+      draw();
+      panel.append(form);
+      tick = setInterval(() => { hint.textContent = hintText(); }, 15000);
+      rpc("schedule.get").then(j => {       // the hub's time, for the hint and the default time
+        if (!alive()) return;
+        sched = j;
+        fetchedAt = Date.now();
+        hubMin = toMin(j.hub_time.slice(4)) + new Date(fetchedAt).getSeconds() / 60;
+        hubTs = typeof j.hub_ts === "number" ? j.hub_ts : null;
+        tz = hubTs != null && typeof j.utc_offset === "number" && Array.isArray(j.utc_changes)
+          ? { offset: j.utc_offset, changes: j.utc_changes } : null;
+        if (!typed) at.value = defaultAt();
+        render();
+        draw();
+      }).catch(() => { /* the hint stays "…" */ });
+    }, { onClose: () => clearInterval(tick),
+         refocus: () => document.querySelector(".timers .timer-text") || document.querySelector(".hero .power-btn") });
   }
 
   async function act(action, value, opts) {
