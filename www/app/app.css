@@ -333,6 +333,7 @@ main.bare { padding-bottom: 40px; }
 .updated .icon-btn { width: 30px; height: 30px; }
 /* one-off timers: a neutral row each (tinted rows looked like alarms) */
 .timers .notice { align-items: center; margin-top: 10px; }
+.timers .add-timer { display: inline-flex; align-items: center; gap: 6px; margin-top: 8px; }
 .notice.timer-on > svg.i { color: var(--accent); }
 .notice.timer-off > svg.i { color: var(--cool); }
 .timer-text {

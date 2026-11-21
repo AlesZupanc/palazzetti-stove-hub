@@ -101,6 +101,12 @@ Stove.views[""] = async function viewHome(root, arg, alive) {
     const notice = h("div", { class: "notice", hidden: true });
     // (aria-live off: the countdown is not read out again every few seconds)
     const timers = h("div", { class: "timers", "aria-live": "off", hidden: true });
+    // "Set a timer" below them: the way to a timer without switching (also in the on/off question)
+    const addLabel = h("span", {}, "Set a timer");
+    const addTimer = h("button", { class: "link-btn add-timer", type: "button", onclick: () => {
+      const T = hubTimers();
+      editTimer({ action: T.length === 1 ? (T[0].action === "on" ? "off" : "on") : undefined });
+    } }, icon("timer", "sm"), addLabel);
     const updatedText = h("span");
     const updated = h("div", { class: "updated" }, icon("clock", "sm"), updatedText,
       h("button", { class: "icon-btn", type: "button", "aria-label": "Refresh", onclick: () => refresh(true) },
@@ -148,13 +154,16 @@ Stove.views[""] = async function viewHome(root, arg, alive) {
     }
     function drawTimers() {
       const T = hubTimers();      // (also when the box did not answer at load: Change and Cancel need only the hub)
-      timers.hidden = !T.length;
+      const canAdd = timersOk(S) && T.length < 2;           // (one on and one off timer at most)
+      timers.hidden = !T.length && !canAdd;
       const rows = T.map(t => {
         let row = timerRows.get(t.id);
         if (row) row.draw(t);
         else timerRows.set(t.id, row = timerRow(t));
         return row.el;
       });
+      addLabel.textContent = !T.length ? "Set a timer" : T[0].action === "on" ? "Add an off timer" : "Add an on timer";
+      if (canAdd) rows.push(addTimer);
       for (const id of [...timerRows.keys()]) if (!T.some(t => t.id === id)) timerRows.delete(id);
       if (rows.length !== timers.children.length || rows.some((r, i) => timers.children[i] !== r)) timers.replaceChildren(...rows);
     }
